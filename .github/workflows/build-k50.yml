@@ -273,13 +273,40 @@ jobs:
 
           test -f "$KERNEL_ROOT/build/build.sh"
           test -f "$KERNEL_ROOT/common/Makefile"
-          grep -q '^SUBLEVEL = 198$' "$KERNEL_ROOT/common/Makefile"
+
+          STOCK_TAG="android12-5.10-2023-11_r2"
+          STOCK_COMMIT="226a9632f13d26e93fa416f6b003712b69118322"
+          COMMIT=$(git -C "$KERNEL_ROOT/common" rev-parse HEAD)
+          if [ "$COMMIT" != "$STOCK_COMMIT" ]; then
+            echo "清单当前提交 $COMMIT 与原厂不一致，切换到发布标签 $STOCK_TAG 源码"
+            for url in \
+              https://android.googlesource.com/kernel/common \
+              https://github.com/aosp-mirror/kernel_common.git; do
+              for attempt in 1 2 3; do
+                if git -C "$KERNEL_ROOT/common" fetch --depth=1 "$url" "refs/tags/${STOCK_TAG}"; then
+                  TARGET=$(git -C "$KERNEL_ROOT/common" rev-parse 'FETCH_HEAD^{commit}')
+                  if [ "$TARGET" = "$STOCK_COMMIT" ]; then
+                    git -C "$KERNEL_ROOT/common" checkout --detach "$TARGET"
+                    break 2
+                  fi
+                  echo "标签 ${STOCK_TAG} 指向 ${TARGET}，不是预期提交 ${STOCK_COMMIT}"
+                else
+                  echo "从 ${url} 获取 ${STOCK_TAG} 失败（第 ${attempt}/3 次）"
+                fi
+                sleep $((attempt * 5))
+              done
+            done
+          fi
           COMMIT=$(git -C "$KERNEL_ROOT/common" rev-parse HEAD)
           echo "内核源码提交: $COMMIT"
-          case "$COMMIT" in
-            226a9632f13d*) echo "源码提交与原厂 5.10.198 记录一致" ;;
-            *) echo "::warning::源码提交不是 226a9632f13d，请确认上游清单是否变动" ;;
-          esac
+          if [ "$COMMIT" != "$STOCK_COMMIT" ]; then
+            echo "::error::内核源码未对齐原厂提交 ${STOCK_COMMIT}（当前 ${COMMIT}）"
+            exit 1
+          fi
+          echo "源码提交与原厂 5.10.198 一致: ${COMMIT}（${STOCK_TAG}）"
+          grep -q '^SUBLEVEL = 198$' "$KERNEL_ROOT/common/Makefile"
+          grep -q '^VERSION = 5$' "$KERNEL_ROOT/common/Makefile"
+          grep -q '^PATCHLEVEL = 10$' "$KERNEL_ROOT/common/Makefile"
 
       - name: 集成 Root 管理器
         run: |
@@ -340,7 +367,7 @@ jobs:
           ANDROID_VERSION=android12 \
           KERNEL_VERSION=5.10 \
           KSU_VARIANT="$KSU_VARIANT" \
-          OS_PATCH_LEVEL=2024-01 \
+          OS_PATCH_LEVEL=2023-11 \
           SUB_LEVEL=198 \
           KERNEL_PATCHES="$RUNNER_TEMP/unused-kernel-patches" \
           LEGACY_SUKISU_CONFIG="" \
@@ -518,8 +545,46 @@ jobs:
           test -f "$DIST/Image"
           echo "构建产物:"
           ls -lh "$DIST/Image" "$DIST/Image.lz4" 2>/dev/null || ls -lh "$DIST/Image"
+
+          OUT_DIR="$KERNEL_ROOT/out/android12-5.10"
+          KCONFIG=$(find "$OUT_DIR" -maxdepth 3 -name .config -print -quit)
+          if [ -z "$KCONFIG" ]; then
+            echo "::error::未找到构建生成的 .config"
+            exit 1
+          fi
+          echo "构建配置: $KCONFIG"
+          echo "关键配置:"
+          grep -E '^CONFIG_(KSU|KSU_SUSFS[A-Z_]*|NOMOUNT|TMPFS_XATTR|TMPFS_POSIX_ACL|LOCALVERSION)=' "$KCONFIG" || true
+          REQUIRED_CONFIGS=(CONFIG_KSU)
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            REQUIRED_CONFIGS+=(CONFIG_KSU_SUSFS)
+          fi
+          if [ "$USE_NOMOUNT" = "true" ]; then
+            REQUIRED_CONFIGS+=(CONFIG_NOMOUNT)
+          fi
+          for SYMBOL in "${REQUIRED_CONFIGS[@]}"; do
+            if ! grep -q "^${SYMBOL}=y$" "$KCONFIG"; then
+              echo "::error::构建配置缺少 ${SYMBOL}=y"
+              exit 1
+            fi
+          done
+
+          UTSRELEASE=$(find "$OUT_DIR" -maxdepth 4 -path '*/include/generated/utsrelease.h' -print -quit)
+          echo "生成的 utsrelease.h:"
+          if [ -n "$UTSRELEASE" ]; then
+            echo "$UTSRELEASE"
+            cat "$UTSRELEASE"
+          else
+            echo "未找到 utsrelease.h"
+          fi
+          BANNER=$(strings -a "$DIST/Image" | grep -m1 '^Linux version 5\.10\.198' || true)
           echo "内核版本横幅:"
-          strings "$DIST/Image" | grep -m1 'Linux version' || true
+          echo "${BANNER:-未找到}"
+          if [ -z "$BANNER" ]; then
+            echo "::error::Image 中未找到 Linux version 5.10.198 横幅"
+            exit 1
+          fi
+
           sha256sum "$DIST/Image" | tee "$GITHUB_WORKSPACE/Image.sha256"
           cp "$DIST/Image" "$ANY_KERNEL3/Image"
 
