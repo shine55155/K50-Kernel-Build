@@ -25,6 +25,11 @@ on:
         required: true
         type: boolean
         default: true
+      fix_unicode_bypass:
+        description: "启用 Unicode 不可见码点绕过修复（默认开启）"
+        required: true
+        type: boolean
+        default: true
       use_bbg:
         description: "启用 BBG 基带/关键分区保护（可选）"
         required: true
@@ -67,6 +72,7 @@ jobs:
       KSU_VARIANT: ${{ inputs.ksu_variant }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       USE_NOMOUNT: ${{ inputs.use_nomount }}
+      FIX_UNICODE_BYPASS: ${{ inputs.fix_unicode_bypass }}
       USE_BBG: ${{ inputs.use_bbg }}
       USE_KPM: ${{ inputs.use_kpm }}
       VERSION_INPUT: ${{ inputs.version }}
@@ -81,6 +87,7 @@ jobs:
           echo "Root 管理器: $KSU_VARIANT"
           echo "SUSFS: $ENABLE_SUSFS"
           echo "NoMount: $USE_NOMOUNT"
+          echo "Unicode 不可见码点绕过修复: $FIX_UNICODE_BYPASS"
           echo "BBG: $USE_BBG"
           echo "KPM: $USE_KPM"
           echo "自定义内核后缀: ${VERSION_INPUT:-<自动>}"
@@ -387,19 +394,32 @@ jobs:
           fi
           echo "NoMount 集成完成: $(git -C NoMount rev-parse HEAD)"
 
-      - name: 应用 Unicode 不可见字符修复（如源码尚未包含）
-        if: env.ENABLE_SUSFS == 'true'
+      - name: 应用 Unicode 不可见字符绕过修复
+        if: env.FIX_UNICODE_BYPASS == 'true'
         run: |
           set -euo pipefail
           cd "$KERNEL_ROOT/common"
-          if [ ! -f fs/unicode/mkutf8data.c ] || ! grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
-            echo "源码已包含 Unicode 修复，跳过"
+          if [ ! -f fs/unicode/mkutf8data.c ]; then
+            echo "::error::源码缺少 fs/unicode/mkutf8data.c，无法应用 Unicode 修复"
+            exit 1
+          fi
+          if ! grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
+            echo "源码已包含 Unicode 不可见字符绕过修复，跳过补丁"
             exit 0
           fi
+
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
             -o "$RUNNER_TEMP/unicode_bypass.patch" \
             "https://raw.githubusercontent.com/Numbersf/Action-Build/449d142dff1cd76e935fb1a4fd107bf7dbe466f8/patches/unicode_bypass_fix_6.1-.patch"
-          patch -p1 --forward < "$RUNNER_TEMP/unicode_bypass.patch" || true
+
+          echo "应用 Unicode 不可见字符绕过修复补丁..."
+          patch -p1 --forward --batch < "$RUNNER_TEMP/unicode_bypass.patch"
+
+          if grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
+            echo "::error::Unicode 修复补丁应用后仍检测到 ignore_init"
+            exit 1
+          fi
+          echo "Unicode 不可见字符绕过修复已应用"
 
       - name: 集成 BBG（可选）
         if: env.USE_BBG == 'true'

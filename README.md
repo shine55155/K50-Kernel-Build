@@ -25,13 +25,14 @@
 | BakaSU | 开启 | 最新 `main`，由 `kernel/setup.sh` 织入 |
 | SUSFS | 开启 | `simonpunk/susfs4ksu` 的 `gki-android12-5.10`，默认固定提交 `276b2328` |
 | NoMount | 开启 | `maxsteeel/nomount` dev 内核侧支持，`CONFIG_NOMOUNT=y` |
-| Unicode 不可见字符修复 | SUSFS 开启时自动检查 | 源码已包含则跳过 |
+| Unicode 不可见码点绕过修复 | 开启 | 固定 Action-Build 补丁，修复 `Default_Ignorable_Code_Point` 导致的路径绕过 |
 | LTO | Thin LTO | 兼容老款 GKI 与 vendor 模块 |
 | 产物 | AnyKernel3 | 保留原厂 boot 的 ramdisk，仅替换内核 `Image` |
 
 也可在运行时切换：
 
 - Root 管理器：`BakaSU`（默认）、`SukiSU`、`Official`（KernelSU 官方）
+- Unicode 不可见码点绕过修复：默认开启，可独立关闭；即使关闭 SUSFS 也会按此开关应用
 - `KPM`：BakaSU/SukiSU 可开启；Official 不支持，会自动忽略
 - `BBG`：基带/关键分区保护，可选，默认关闭
 - 自定义内核后缀和构建时间（默认值与原厂一致；后缀留空则自动生成随机标识）
