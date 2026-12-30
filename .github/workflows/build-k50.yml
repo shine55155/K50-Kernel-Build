@@ -169,7 +169,7 @@ jobs:
           echo "ANY_KERNEL3=$GITHUB_WORKSPACE/AnyKernel3" >> "$GITHUB_ENV"
           echo "SUSFS4KSU=$GITHUB_WORKSPACE/susfs4ksu" >> "$GITHUB_ENV"
           echo "REPO=$GITHUB_WORKSPACE/git-repo/repo" >> "$GITHUB_ENV"
-          echo "DEFCONFIG=$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig" >> "$GITHUB_ENV"
+          echo "DEFCONFIG=$GITHUB_WORKSPACE/android12-5.10-198/common/arch/arm64/configs/gki_defconfig" >> "$GITHUB_ENV"
           echo "ZZH_PATCHES=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           echo "SUKISU_PATCHES=$GITHUB_WORKSPACE/third_party/SukiSU_patch" >> "$GITHUB_ENV"
           echo "KERNEL_PATCHES=$GITHUB_WORKSPACE/third_party/kernel_patches" >> "$GITHUB_ENV"
