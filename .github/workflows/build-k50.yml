@@ -25,16 +25,31 @@ on:
         required: true
         type: boolean
         default: true
-      fix_unicode_bypass:
-        description: "启用 Unicode 不可见码点绕过修复（默认开启）"
+      use_zram:
+        description: "启用 ZRAM LZ4KD/LZ4K 压缩增强（默认开启）"
         required: true
         type: boolean
         default: true
       use_bbg:
-        description: "启用 BBG 基带/关键分区保护（可选）"
+        description: "启用 BBG 基带/关键分区保护（默认开启）"
         required: true
         type: boolean
-        default: false
+        default: true
+      use_networking:
+        description: "启用网络增强 BBRv3/IPSet/Qdisc/CIFS/WireGuard（默认开启）"
+        required: true
+        type: boolean
+        default: true
+      cve_2026_43499_patch:
+        description: "应用 CVE-2026-43499/CVE-2026-53163 rtmutex 修复链（默认开启）"
+        required: true
+        type: boolean
+        default: true
+      fix_unicode_bypass:
+        description: "启用 Unicode 不可见码点绕过修复（源码已含则自动跳过）"
+        required: true
+        type: boolean
+        default: true
       use_kpm:
         description: "KPM 内核模块支持（BakaSU/SukiSU 可选，默认关闭）"
         required: true
@@ -72,8 +87,11 @@ jobs:
       KSU_VARIANT: ${{ inputs.ksu_variant }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       USE_NOMOUNT: ${{ inputs.use_nomount }}
-      FIX_UNICODE_BYPASS: ${{ inputs.fix_unicode_bypass }}
+      USE_ZRAM: ${{ inputs.use_zram }}
       USE_BBG: ${{ inputs.use_bbg }}
+      USE_NETWORKING: ${{ inputs.use_networking }}
+      CVE_2026_43499_PATCH: ${{ inputs.cve_2026_43499_patch }}
+      FIX_UNICODE_BYPASS: ${{ inputs.fix_unicode_bypass }}
       USE_KPM: ${{ inputs.use_kpm }}
       VERSION_INPUT: ${{ inputs.version }}
       BUILD_TIME_INPUT: ${{ inputs.build_time }}
@@ -87,8 +105,11 @@ jobs:
           echo "Root 管理器: $KSU_VARIANT"
           echo "SUSFS: $ENABLE_SUSFS"
           echo "NoMount: $USE_NOMOUNT"
-          echo "Unicode 不可见码点绕过修复: $FIX_UNICODE_BYPASS"
-          echo "BBG: $USE_BBG"
+          echo "ZRAM LZ4KD/LZ4K 增强: $USE_ZRAM"
+          echo "BBG 基带保护: $USE_BBG"
+          echo "网络增强 (BBRv3/IPSet/Qdisc/CIFS/WireGuard): $USE_NETWORKING"
+          echo "CVE-2026-43499 rtmutex 修复链: $CVE_2026_43499_PATCH"
+          echo "Unicode 不可见码点绕过修复: $FIX_UNICODE_BYPASS（源码已含则跳过）"
           echo "KPM: $USE_KPM"
           echo "自定义内核后缀: ${VERSION_INPUT:-<自动>}"
           echo "构建时间: ${BUILD_TIME_INPUT:-<当前 UTC>}"
@@ -148,6 +169,10 @@ jobs:
           echo "ANY_KERNEL3=$GITHUB_WORKSPACE/AnyKernel3" >> "$GITHUB_ENV"
           echo "SUSFS4KSU=$GITHUB_WORKSPACE/susfs4ksu" >> "$GITHUB_ENV"
           echo "REPO=$GITHUB_WORKSPACE/git-repo/repo" >> "$GITHUB_ENV"
+          echo "DEFCONFIG=$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig" >> "$GITHUB_ENV"
+          echo "ZZH_PATCHES=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "SUKISU_PATCHES=$GITHUB_WORKSPACE/third_party/SukiSU_patch" >> "$GITHUB_ENV"
+          echo "KERNEL_PATCHES=$GITHUB_WORKSPACE/third_party/kernel_patches" >> "$GITHUB_ENV"
 
           mkdir -p "$GITHUB_WORKSPACE/git-repo"
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 \
@@ -315,6 +340,16 @@ jobs:
           grep -q '^VERSION = 5$' "$KERNEL_ROOT/common/Makefile"
           grep -q '^PATCHLEVEL = 10$' "$KERNEL_ROOT/common/Makefile"
 
+      - name: 应用 CVE-2026-43499 rtmutex 修复链
+        if: env.CVE_2026_43499_PATCH == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT/common"
+          bash "$GITHUB_WORKSPACE/security_patch/apply_cve_2026_43499.sh" \
+            5.10 198 "$GITHUB_WORKSPACE/security_patch"
+          grep -q 'struct task_struct \*waiter_task = waiter->task;' kernel/locking/rtmutex.c
+          echo "CVE-2026-43499/CVE-2026-53163 修复链校验通过"
+
       - name: 集成 Root 管理器
         run: |
           set -euo pipefail
@@ -421,20 +456,188 @@ jobs:
           fi
           echo "Unicode 不可见字符绕过修复已应用"
 
-      - name: 集成 BBG（可选）
+      - name: 配置 ZRAM LZ4 补丁栈
+        if: env.USE_ZRAM == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT/common"
+
+          echo "升级内核 LZ4 到支持 ARM64 NEON 的版本..."
+          rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
+          cp -r "$ZZH_PATCHES/zram/lz4/." ./lib/lz4/
+          cp -r "$ZZH_PATCHES/zram/include/linux/." ./include/linux/
+          bash "$ZZH_PATCHES/zram/apply_lz4_neon.sh"
+
+          if [ -f "fs/f2fs/Makefile" ] && ! grep -qF 'f2fs-$(CONFIG_F2FS_IOSTAT) += iostat.o' "fs/f2fs/Makefile"; then
+            echo 'f2fs-$(CONFIG_F2FS_IOSTAT) += iostat.o' >> "fs/f2fs/Makefile"
+          fi
+
+          echo "合入 LZ4K/LZ4KD 压缩算法..."
+          cp -r "$SUKISU_PATCHES/other/zram/lz4k/include/linux/." ./include/linux/
+          cp -r "$SUKISU_PATCHES/other/zram/lz4k/lib/." ./lib/
+          cp -r "$SUKISU_PATCHES/other/zram/lz4k/crypto/." ./crypto/
+          rm -rf ./lib/lz4k_oplus
+          mkdir -p ./lib/lz4k_oplus
+          cp -r "$SUKISU_PATCHES/other/zram/lz4k_oplus/." ./lib/lz4k_oplus/
+
+          echo "应用 lz4kd.patch..."
+          patch -p1 --batch --forward -F 3 < "$SUKISU_PATCHES/other/zram/zram_patch/5.10/lz4kd.patch"
+          echo "应用 lz4k_oplus.patch..."
+          patch -p1 --batch --forward -F 3 < "$SUKISU_PATCHES/other/zram/zram_patch/5.10/lz4k_oplus.patch"
+          echo "ZRAM LZ4KD/LZ4K 补丁栈应用完成"
+
+      - name: 为 EROFS 的 LZ4 原地解压设置安全余量下限
+        if: env.USE_ZRAM == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT/common"
+          # lz4/lz4@3d5c81017890：快速解码最多额外写入 63 字节，数据膨胀还需预留 2 字节。
+          # 仅在 EROFS 判断是否共用缓冲区时设置下限，保留解码器要求的更大余量。
+          file=fs/erofs/decompressor.c
+          mapfile -t calls < <(grep -n '^[^#*/]*\bLZ4_DECOMPRESS_INPLACE_MARGIN(' "$file")
+
+          pattern='LZ4_DECOMPRESS_INPLACE_MARGIN\((inlen|inputsize|rq->inputsize)\)'
+          if (( ${#calls[@]} != 1 )) || [[ ! ${calls[0]} =~ $pattern ]]; then
+            echo "::error::无法识别 $file 中的 LZ4 原地解压余量判断，请检查调用位置和参数"
+            exit 1
+          fi
+
+          margin=${BASH_REMATCH[0]}
+          size=${BASH_REMATCH[1]}
+          required="max_t(unsigned int, $margin, ($size >> 8) + 65)"
+          if [[ ${calls[0]} == *"$required"* ]]; then
+            echo "EROFS 已设置 LZ4 原地解压余量下限"
+            exit 0
+          fi
+          line=${calls[0]%%:*}
+          sed -i "${line}s/$margin/$required/" "$file"
+          echo "已更新 $file 第 $line 行的解压余量判断"
+
+      - name: 集成 BBG 基带保护
         if: env.USE_BBG == 'true'
         run: |
           set -euo pipefail
           cd "$KERNEL_ROOT"
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
           DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
           grep -q '^CONFIG_BBG=y$' "$DEFCONFIG" || echo 'CONFIG_BBG=y' >> "$DEFCONFIG"
           sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' "$KERNEL_ROOT/common/security/Kconfig"
+          grep -q '^CONFIG_BBG=y$' "$DEFCONFIG"
+          grep -q 'baseband_guard' "$KERNEL_ROOT/common/security/Kconfig"
+
+      - name: 应用网络增强（BBRv3 / IPSet / Qdisc / CIFS / WireGuard）
+        if: env.USE_NETWORKING == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT/common"
+
+          BBR3_DIR="$KERNEL_PATCHES/common/bbrv3"
+          KVER=5.10
+          AVER=android12
+          BBR3_PATCH="$BBR3_DIR/0001-net-tcp-backport-BBRv3-to-android12-5.10.patch"
+
+          if [ ! -f "$BBR3_PATCH" ]; then
+            echo "::error::BBRv3 补丁不存在: $BBR3_PATCH"
+            exit 1
+          fi
+          echo "[*] 使用 BBRv3 补丁: $(basename "$BBR3_PATCH")"
+          if patch -p1 --dry-run < "$BBR3_PATCH" >/dev/null 2>&1; then
+            patch -p1 --no-backup-if-mismatch < "$BBR3_PATCH"
+            echo "[+] BBRv3 补丁已应用"
+          else
+            echo "::error::BBRv3 补丁应用失败，源码上下文不匹配"
+            patch -p1 --batch --forward --dry-run < "$BBR3_PATCH" || true
+            exit 1
+          fi
+
+          # 5.10 缺少 proc_dou8vec_minmax（BBRv3 依赖的 5.15+ sysctl API），补两个前置补丁
+          if ! grep -qF 'int proc_dou8vec_minmax(' include/linux/sysctl.h 2>/dev/null; then
+            for prepatch in sysctl_add_proc_dou8vec_minmax sysctl_fix_data-races_in_proc_dou8vec_minmax; do
+              echo "[*] 应用 5.10 sysctl 前置补丁: $prepatch"
+              if patch -p1 --dry-run < "$BBR3_DIR/$prepatch.patch" >/dev/null 2>&1; then
+                patch -p1 --no-backup-if-mismatch < "$BBR3_DIR/$prepatch.patch"
+              else
+                echo "::error::5.10 sysctl 前置补丁应用失败: $prepatch"
+                exit 1
+              fi
+            done
+            echo "[+] 5.10 sysctl 前置补丁已应用"
+          fi
+          grep -qF 'int proc_dou8vec_minmax(' include/linux/sysctl.h
+
+          set_config() {
+            local key="$1" value="$2"
+            if grep -q "^$key=" "$DEFCONFIG"; then
+              sed -i "s|^$key=.*|$key=$value|g" "$DEFCONFIG"
+            elif grep -q "^# $key is not set" "$DEFCONFIG"; then
+              sed -i "s|^# $key is not set|$key=$value|g" "$DEFCONFIG"
+            else
+              echo "$key=$value" >> "$DEFCONFIG"
+            fi
+          }
+
+          # IPSet 全家桶 + netfilter 联动
+          for cfg in IP_SET IP_SET_BITMAP_IP IP_SET_BITMAP_IPMAC IP_SET_BITMAP_PORT \
+            IP_SET_HASH_IP IP_SET_HASH_IPMARK IP_SET_HASH_IPPORT IP_SET_HASH_IPPORTIP \
+            IP_SET_HASH_IPPORTNET IP_SET_HASH_IPMAC IP_SET_HASH_MAC \
+            IP_SET_HASH_NETPORTNET IP_SET_HASH_NET IP_SET_HASH_NETNET \
+            IP_SET_HASH_NETPORT IP_SET_HASH_NETIFACE IP_SET_LIST_SET \
+            NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_SET NETFILTER_XT_TARGET_LOG \
+            NETFILTER_XT_MATCH_RECENT IP6_NF_NAT IP6_NF_TARGET_MASQUERADE \
+            IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT; do
+            set_config "CONFIG_$cfg" y
+          done
+          set_config CONFIG_IP_SET_MAX 65534
+          # 5.10 的 ip_set_core.c 直接使用 CONFIG_IP_SET_MAX，defconfig 值未生效时兜底
+          sed -i 's/CONFIG_IP_SET_MAX/65534/g' net/netfilter/ipset/ip_set_core.c
+
+          # TCP 拥塞控制算法：默认 bbr3
+          for cfg in TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC \
+            TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP; do
+            set_config "CONFIG_$cfg" y
+          done
+          set_config CONFIG_TCP_CONG_BBR3 y
+          set_config CONFIG_DEFAULT_BBR3 y
+          set_config CONFIG_DEFAULT_TCP_CONG '"bbr3"'
+
+          # 流量整形 Qdisc + 连接标记 + TTL/HopLimit + WireGuard
+          for cfg in NET_SCH_FQ NET_SCH_FQ_CODEL NET_SCH_CAKE NET_ACT_CONNMARK \
+            IP_NF_TARGET_TTL IP6_NF_TARGET_HL IP6_NF_MATCH_HL WIREGUARD; do
+            set_config "CONFIG_$cfg" y
+          done
+
+          # CIFS 网络文件系统（NETFS_SUPPORT 为隐藏符号，由 Kconfig 按需选中）
+          for cfg in CIFS NETWORK_FILESYSTEMS KEYS CIFS_XATTR CIFS_POSIX; do
+            set_config "CONFIG_$cfg" y
+          done
+
+          echo "[+] 网络增强配置完成"
 
       - name: 写入内核配置
         run: |
           set -euo pipefail
           DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
+
+          if [ "$USE_ZRAM" = "true" ]; then
+            ZRAM_CONFIGS=(
+              CONFIG_ZSMALLOC=y
+              CONFIG_ZRAM=y
+              CONFIG_MODULE_SIG=n
+              CONFIG_CRYPTO_LZO=y
+              CONFIG_ZRAM_DEF_COMP_LZ4KD=y
+            )
+            while IFS= read -r LINE; do
+              if [[ -n "$LINE" && "$LINE" != \#* ]]; then
+                ZRAM_CONFIGS+=("$LINE")
+              fi
+            done < "$ZZH_PATCHES/config/zram.config"
+            for ITEM in "${ZRAM_CONFIGS[@]}"; do
+              SYMBOL="${ITEM%%=*}"
+              sed -i "/^[[:space:]]*${SYMBOL}=/d; /^[[:space:]]*# ${SYMBOL} is not set$/d" "$DEFCONFIG"
+              echo "$ITEM" >> "$DEFCONFIG"
+            done
+            echo "ZRAM 增强配置已写入（LZ4KD 默认压缩算法）"
+          fi
 
           cat >> "$DEFCONFIG" <<'EOF'
           CONFIG_TMPFS_XATTR=y
@@ -574,13 +777,26 @@ jobs:
           fi
           echo "构建配置: $KCONFIG"
           echo "关键配置:"
-          grep -E '^CONFIG_(KSU|KSU_SUSFS[A-Z_]*|NOMOUNT|TMPFS_XATTR|TMPFS_POSIX_ACL|LOCALVERSION)=' "$KCONFIG" || true
+          grep -E '^CONFIG_(KSU|KSU_SUSFS[A-Z_]*|NOMOUNT|ZRAM|ZRAM_DEF_COMP_LZ4KD|ZSMALLOC|CRYPTO_LZ4K[A-Z_]*|BBG|TCP_CONG_BBR3|DEFAULT_BBR3|DEFAULT_TCP_CONG|IP_SET|NET_SCH_CAKE|WIREGUARD|CIFS|TMPFS_XATTR|TMPFS_POSIX_ACL|LOCALVERSION)=' "$KCONFIG" || true
           REQUIRED_CONFIGS=(CONFIG_KSU)
           if [ "$ENABLE_SUSFS" = "true" ]; then
             REQUIRED_CONFIGS+=(CONFIG_KSU_SUSFS)
           fi
           if [ "$USE_NOMOUNT" = "true" ]; then
             REQUIRED_CONFIGS+=(CONFIG_NOMOUNT)
+          fi
+          if [ "$USE_ZRAM" = "true" ]; then
+            REQUIRED_CONFIGS+=(CONFIG_ZSMALLOC CONFIG_ZRAM CONFIG_ZRAM_DEF_COMP_LZ4KD CONFIG_CRYPTO_LZ4K CONFIG_CRYPTO_LZ4KD CONFIG_CRYPTO_LZ4K_OPLUS)
+          fi
+          if [ "$USE_BBG" = "true" ]; then
+            REQUIRED_CONFIGS+=(CONFIG_BBG)
+          fi
+          if [ "$USE_NETWORKING" = "true" ]; then
+            REQUIRED_CONFIGS+=(CONFIG_TCP_CONG_BBR3 CONFIG_DEFAULT_BBR3 CONFIG_IP_SET CONFIG_NET_SCH_CAKE CONFIG_WIREGUARD CONFIG_CIFS)
+            if ! grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr3"$' "$KCONFIG"; then
+              echo "::error::构建配置缺少 CONFIG_DEFAULT_TCP_CONG=\"bbr3\""
+              exit 1
+            fi
           fi
           for SYMBOL in "${REQUIRED_CONFIGS[@]}"; do
             if ! grep -q "^${SYMBOL}=y$" "$KCONFIG"; then
