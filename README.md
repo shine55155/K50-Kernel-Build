@@ -53,7 +53,7 @@
 
 - **SUSFS**：BakaSU 自带「SUSFS管理器」，刷入内核后保持该开关开启即可使用内置的 `ksu_susfs`。如果想用第三方 WebUI 的 `susfs4ksu` 模块，保留 BakaSU 内置 SUSFS 管理器开启、内置配置留空，所有规则统一在第三方 WebUI 中配置。
 - **NoMount**：本仓库只编译内核侧 `CONFIG_NOMOUNT`，还需要刷入 [maxsteeel/nomount](https://github.com/maxsteeel/nomount) 的用户态挂载元模块（KernelSU 模块格式）。不刷模块时内核侧支持处于闲置状态，不影响其他功能。
-- **BBG（可选）**：开启构建后，还需要配合对应的 BBG 模块使用。
+- **BBG（可选）**：BBG 本身是内核内置的 LSM 保护，**不需要额外刷入用户态模块或安装 APK**；在 Run workflow 里把 `use_bbg` 设为开启并刷入对应内核后即生效，用于阻止非法写入基带和关键分区/设备节点。
 
 ## 和参考仓库的区别
 
