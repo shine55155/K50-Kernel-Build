@@ -1,0 +1,511 @@
+name: 编译红米 K50 内核（5.10.198）
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_variant:
+        description: "Root 管理器（默认 BakaSU）"
+        required: true
+        type: choice
+        options:
+          - BakaSU
+          - SukiSU
+          - Official
+        default: BakaSU
+      enable_susfs:
+        description: "启用内置 SUSFS（默认开启）"
+        required: true
+        type: boolean
+        default: true
+      use_nomount:
+        description: "启用 NoMount 挂载元模块支持（默认开启）"
+        required: true
+        type: boolean
+        default: true
+      use_bbg:
+        description: "启用 BBG 基带/关键分区保护（可选）"
+        required: true
+        type: boolean
+        default: false
+      use_kpm:
+        description: "KPM 内核模块支持（BakaSU/SukiSU 可选，默认关闭）"
+        required: true
+        type: choice
+        options:
+          - "disabled (关闭)"
+          - "enabled (开启)"
+        default: "disabled (关闭)"
+      version:
+        description: "内核版本后缀（默认与原厂一致；留空则自动生成）"
+        required: false
+        type: string
+        default: "-android12-9-00085-g226a9632f13d-ab11136126"
+      build_time:
+        description: "内核构建时间（默认与原厂一致；N/留空=当前 UTC）"
+        required: false
+        type: string
+        default: "Wed Nov 22 14:16:37 UTC 2023"
+      susfs_commit:
+        description: "SUSFS 提交（默认固定为验证过的版本；留空=分支最新）"
+        required: false
+        type: string
+        default: "276b2328194da6700bf4df0475d9a6ea76032934"
+
+jobs:
+  build-k50:
+    name: "K50 ${{ inputs.ksu_variant }} 5.10.198"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      KSU_VARIANT: ${{ inputs.ksu_variant }}
+      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      USE_NOMOUNT: ${{ inputs.use_nomount }}
+      USE_BBG: ${{ inputs.use_bbg }}
+      USE_KPM: ${{ inputs.use_kpm }}
+      VERSION_INPUT: ${{ inputs.version }}
+      BUILD_TIME_INPUT: ${{ inputs.build_time }}
+      SUSFS_COMMIT_INPUT: ${{ inputs.susfs_commit }}
+
+    steps:
+      - name: 显示构建配置
+        run: |
+          echo "Redmi K50 (rubens) GKI 内核构建"
+          echo "源码: AOSP common-android12-5.10-2024-01 (5.10.198)"
+          echo "Root 管理器: $KSU_VARIANT"
+          echo "SUSFS: $ENABLE_SUSFS"
+          echo "NoMount: $USE_NOMOUNT"
+          echo "BBG: $USE_BBG"
+          echo "KPM: $USE_KPM"
+          echo "自定义内核后缀: ${VERSION_INPUT:-<自动>}"
+          echo "构建时间: ${BUILD_TIME_INPUT:-<当前 UTC>}"
+
+      - name: 清理磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/chromium \
+            /usr/local/lib/heroku /usr/local/share/powershell
+          sudo apt-get clean
+          df -h
+
+      - name: 检出仓库
+        uses: actions/checkout@v7
+
+      - name: 初始化环境
+        run: |
+          set -euo pipefail
+          echo "KERNEL_ROOT=$GITHUB_WORKSPACE/android12-5.10-198" >> "$GITHUB_ENV"
+          echo "ANY_KERNEL3=$GITHUB_WORKSPACE/AnyKernel3" >> "$GITHUB_ENV"
+          echo "SUSFS4KSU=$GITHUB_WORKSPACE/susfs4ksu" >> "$GITHUB_ENV"
+          echo "REPO=$GITHUB_WORKSPACE/git-repo/repo" >> "$GITHUB_ENV"
+
+          mkdir -p "$GITHUB_WORKSPACE/git-repo"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 \
+            https://storage.googleapis.com/git-repo-downloads/repo \
+            -o "$GITHUB_WORKSPACE/git-repo/repo"
+          chmod 0755 "$GITHUB_WORKSPACE/git-repo/repo"
+          echo "$GITHUB_WORKSPACE/git-repo" >> "$GITHUB_PATH"
+
+          git config --global user.name "K50-BuildBot"
+          git config --global user.email "actions@users.noreply.github.com"
+          git config --global advice.detachedHead false
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache python3 git curl build-essential \
+            libssl-dev bison flex libelf-dev libncurses-dev dwarves zip unzip
+
+      - name: 配置 ccache
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ccache"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          ccache --max-size=2G
+          ccache --set-config=compression=true
+          ccache -s
+
+      - name: 恢复 ccache 缓存
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: k50-android12-5.10.198-ccache-${{ github.sha }}
+          restore-keys: |
+            k50-android12-5.10.198-ccache-
+
+      - name: 克隆 AnyKernel3
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$ANY_KERNEL3"
+            if git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3.git "$ANY_KERNEL3"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::AnyKernel3 克隆失败"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          rm -rf "$ANY_KERNEL3/.git"
+          test -f "$ANY_KERNEL3/META-INF/com/google/android/update-binary"
+
+      - name: 同步 AOSP 5.10.198 内核源码
+        run: |
+          set -euo pipefail
+          mkdir -p "$KERNEL_ROOT"
+          cd "$KERNEL_ROOT"
+
+          FORMATTED_BRANCH="android12-5.10-2024-01"
+          MAX_ATTEMPTS=3
+          SYNC_TIMEOUT=20m
+
+          init_repo() {
+            "$REPO" init --depth=1 -u https://android.googlesource.com/kernel/manifest \
+              -b "common-${FORMATTED_BRANCH}" --repo-rev=v2.16 || return 1
+
+            local ok=false remote_branch=""
+            for _ in 1 2 3; do
+              if remote_branch=$(git ls-remote https://android.googlesource.com/kernel/common "$FORMATTED_BRANCH"); then
+                ok=true
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" != true ]; then
+              echo "git ls-remote 查询 ${FORMATTED_BRANCH} 失败"
+              return 1
+            fi
+
+            local manifest=".repo/manifests/default.xml"
+            if grep -q deprecated <<< "$remote_branch"; then
+              echo "分支已归档为 deprecated/${FORMATTED_BRANCH}"
+              sed -i "s/\"${FORMATTED_BRANCH}\"/\"deprecated/${FORMATTED_BRANCH}\"/g" "$manifest"
+            elif [ -z "$remote_branch" ]; then
+              local latest_tag
+              latest_tag=$(git ls-remote https://android.googlesource.com/kernel/common "refs/tags/${FORMATTED_BRANCH}_r*" 2>/dev/null \
+                | awk '{print $2}' | grep -v '\^{}$' | sed 's|refs/tags/||' \
+                | awk -F'_r' '{print $NF+0, $0}' | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+              if [ -z "$latest_tag" ]; then
+                echo "::error::分支 ${FORMATTED_BRANCH} 在上游既无分支也无发布 tag"
+                return 1
+              fi
+              echo "分支已被上游删除，回退到发布 tag: $latest_tag"
+              sed -i "/path=\"common\"/ s|revision=\"${FORMATTED_BRANCH}\"|revision=\"refs/tags/${latest_tag}\"|" "$manifest"
+            fi
+          }
+
+          attempt=1
+          while :; do
+            echo "第 ${attempt}/${MAX_ATTEMPTS} 次同步 common-${FORMATTED_BRANCH}"
+            df -h "$PWD" | tail -n +2 || true
+            rc=0
+            if init_repo; then
+              SYNC_FLAGS="-c -j4 --jobs-checkout=4 --no-tags --no-clone-bundle --retry-fetches=3"
+              if [ "$attempt" -gt 1 ]; then
+                SYNC_FLAGS="$SYNC_FLAGS --force-sync"
+              fi
+              timeout -k 60 "$SYNC_TIMEOUT" "$REPO" sync $SYNC_FLAGS || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                echo "内核源码同步成功"
+                break
+              fi
+              echo "repo sync 失败，退出码 $rc"
+            else
+              rc=1
+              echo "repo init 或分支预检失败"
+            fi
+
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::内核源码同步连续失败"
+              exit "$rc"
+            fi
+            if [ "$attempt" -eq $((MAX_ATTEMPTS - 1)) ]; then
+              echo "清理半成品目录后重试"
+              find "$PWD" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+            fi
+            sleep 15
+            attempt=$((attempt + 1))
+          done
+
+          test -f "$KERNEL_ROOT/build/build.sh"
+          test -f "$KERNEL_ROOT/common/Makefile"
+          grep -q '^SUBLEVEL = 198$' "$KERNEL_ROOT/common/Makefile"
+          COMMIT=$(git -C "$KERNEL_ROOT/common" rev-parse HEAD)
+          echo "内核源码提交: $COMMIT"
+          case "$COMMIT" in
+            226a9632f13d*) echo "源码提交与原厂 5.10.198 记录一致" ;;
+            *) echo "::warning::源码提交不是 226a9632f13d，请确认上游清单是否变动" ;;
+          esac
+
+      - name: 集成 Root 管理器
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          echo "安装 Root 管理器: $KSU_VARIANT"
+          case "$KSU_VARIANT" in
+            BakaSU)
+              curl -fsSL --retry 3 https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh | bash -s main
+              ;;
+            SukiSU)
+              if [ "$ENABLE_SUSFS" = "true" ]; then
+                KSU_ARG="builtin"
+              else
+                KSU_ARG="main"
+              fi
+              curl -fsSL --retry 3 https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh | bash -s "$KSU_ARG"
+              ;;
+            Official)
+              curl -fsSL --retry 3 https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh | bash -s main
+              ;;
+            *)
+              echo "::error::未知 Root 管理器: $KSU_VARIANT"
+              exit 1
+              ;;
+          esac
+          test -d "$KERNEL_ROOT/KernelSU"
+          echo "Root 管理器提交: $(git -C "$KERNEL_ROOT/KernelSU" rev-parse HEAD)"
+
+      - name: 拉取 SUSFS
+        if: env.ENABLE_SUSFS == 'true'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$SUSFS4KSU"
+            if git clone -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS4KSU"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::SUSFS 克隆失败"
+              exit 1
+            fi
+            sleep $((attempt * 8))
+          done
+          if [ -n "$SUSFS_COMMIT_INPUT" ]; then
+            git -C "$SUSFS4KSU" checkout "$SUSFS_COMMIT_INPUT"
+          fi
+          echo "SUSFS 提交: $(git -C "$SUSFS4KSU" rev-parse HEAD)"
+
+      - name: 应用 SUSFS 内核补丁
+        if: env.ENABLE_SUSFS == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            -o "$RUNNER_TEMP/susfs_apply.sh" \
+            "https://raw.githubusercontent.com/zzh20188/GKI_KernelSU_SUSFS/52c4d42183420bac8516d4a5880ed23de7696f81/scripts/susfs_fixes/apply.sh"
+          cd "$KERNEL_ROOT"
+          ANDROID_VERSION=android12 \
+          KERNEL_VERSION=5.10 \
+          KSU_VARIANT="$KSU_VARIANT" \
+          OS_PATCH_LEVEL=2024-01 \
+          SUB_LEVEL=198 \
+          KERNEL_PATCHES="$RUNNER_TEMP/unused-kernel-patches" \
+          LEGACY_SUKISU_CONFIG="" \
+          bash "$RUNNER_TEMP/susfs_apply.sh"
+
+      - name: 集成 NoMount
+        if: env.USE_NOMOUNT == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT/common"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -s dev
+          test -L fs/nomount
+          DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
+          if ! grep -q '^CONFIG_NOMOUNT=y$' "$DEFCONFIG"; then
+            echo 'CONFIG_NOMOUNT=y' >> "$DEFCONFIG"
+          fi
+          echo "NoMount 集成完成: $(git -C NoMount rev-parse HEAD)"
+
+      - name: 应用 Unicode 不可见字符修复（如源码尚未包含）
+        if: env.ENABLE_SUSFS == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT/common"
+          if [ ! -f fs/unicode/mkutf8data.c ] || ! grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
+            echo "源码已包含 Unicode 修复，跳过"
+            exit 0
+          fi
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            -o "$RUNNER_TEMP/unicode_bypass.patch" \
+            "https://raw.githubusercontent.com/Numbersf/Action-Build/449d142dff1cd76e935fb1a4fd107bf7dbe466f8/patches/unicode_bypass_fix_6.1-.patch"
+          patch -p1 --forward < "$RUNNER_TEMP/unicode_bypass.patch" || true
+
+      - name: 集成 BBG（可选）
+        if: env.USE_BBG == 'true'
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
+          DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
+          grep -q '^CONFIG_BBG=y$' "$DEFCONFIG" || echo 'CONFIG_BBG=y' >> "$DEFCONFIG"
+          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' "$KERNEL_ROOT/common/security/Kconfig"
+
+      - name: 写入内核配置
+        run: |
+          set -euo pipefail
+          DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
+
+          cat >> "$DEFCONFIG" <<'EOF'
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_KSU=y
+          EOF
+
+          if [ "$USE_KPM" = "enabled (开启)" ]; then
+            if [ "$KSU_VARIANT" = "Official" ]; then
+              echo "::warning::KernelSU Official 不支持 KPM，已忽略 KPM 开关"
+            else
+              if ! grep -RqsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' "$KERNEL_ROOT/common" "$KERNEL_ROOT/KernelSU" 2>/dev/null; then
+                echo "::error::已请求 KPM，但当前 KernelSU 源码未声明 CONFIG_KPM"
+                exit 1
+              fi
+              echo 'CONFIG_KPM=y' >> "$DEFCONFIG"
+            fi
+          fi
+
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            SUSFS_CONFIGS=(
+              CONFIG_KSU_SUSFS
+              CONFIG_KSU_SUSFS_SUS_PATH
+              CONFIG_KSU_SUSFS_SUS_MOUNT
+              CONFIG_KSU_SUSFS_SUS_KSTAT
+              CONFIG_KSU_SUSFS_SPOOF_UNAME
+              CONFIG_KSU_SUSFS_ENABLE_LOG
+              CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+              CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+              CONFIG_KSU_SUSFS_OPEN_REDIRECT
+              CONFIG_KSU_SUSFS_SUS_MAP
+            )
+
+            for SYMBOL in "${SUSFS_CONFIGS[@]}" CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER; do
+              sed -i "/^[[:space:]]*${SYMBOL}=/d; /^[[:space:]]*# ${SYMBOL} is not set$/d" "$DEFCONFIG"
+            done
+
+            KSU_KCONFIG="$KERNEL_ROOT/KernelSU/kernel/Kconfig"
+            if [ -f "$KSU_KCONFIG" ] \
+              && grep -qE '^[[:space:]]*(menuconfig|config)[[:space:]]+KSU_SUSFS_PRIORITY_UID_FILTER([[:space:]]|$)' "$KSU_KCONFIG"; then
+              SUSFS_CONFIGS+=(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER)
+            fi
+            printf '%s=y\n' "${SUSFS_CONFIGS[@]}" >> "$DEFCONFIG"
+          fi
+
+          if [ -f "$KERNEL_ROOT/common/build.config.gki" ]; then
+            sed -i 's/check_defconfig//' "$KERNEL_ROOT/common/build.config.gki"
+          fi
+
+      - name: 设置内核版本后缀
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          VERSION_CLEAN="$(printf '%s' "$VERSION_INPUT" | tr -d '[:space:]')"
+          if [ -z "$VERSION_CLEAN" ]; then
+            BID="ab$((RANDOM % 90000000 + 10000000))"
+            GHASH=$(git -C "$KERNEL_ROOT/common" rev-parse HEAD | cut -c1-13)
+            VERSION_CLEAN="-android12-g${GHASH}-${BID}"
+            echo "未指定后缀，自动生成: $VERSION_CLEAN"
+          fi
+          VERSION_CLEAN="$(printf '%s' "$VERSION_CLEAN" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+//')"
+          if [ -z "$VERSION_CLEAN" ]; then
+            echo "::error::内核后缀不能只包含主版本号"
+            exit 1
+          fi
+          case "$VERSION_CLEAN" in
+            *[!A-Za-z0-9._+-]*)
+              echo "::error::内核后缀只能包含字母、数字、点、下划线、加号和连字符"
+              exit 1
+              ;;
+          esac
+          echo "最终内核后缀: $VERSION_CLEAN"
+
+          SETLOCAL="$KERNEL_ROOT/common/scripts/setlocalversion"
+          sed -i "\$s|echo \"\$res\"|echo \"${VERSION_CLEAN}\"|" "$SETLOCAL"
+          DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
+          if grep -q '^CONFIG_LOCALVERSION=' "$DEFCONFIG"; then
+            sed -i "/^CONFIG_LOCALVERSION=/ s|=\"[^\"]*\"|=\"${VERSION_CLEAN}\"|" "$DEFCONFIG"
+          else
+            echo "CONFIG_LOCALVERSION=\"${VERSION_CLEAN}\"" >> "$DEFCONFIG"
+          fi
+
+      - name: 设置构建时间与编译者
+        env:
+          INPUT_TIME: ${{ inputs.build_time }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TIME" ] && [ "$INPUT_TIME" != "N" ] && [ "$INPUT_TIME" != "n" ]; then
+            TIME_REGEX='^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (0[1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] UTC [0-9]{4}$'
+            if [[ ! "$INPUT_TIME" =~ $TIME_REGEX ]]; then
+              echo "::error::构建时间格式必须形如 Wed Nov 22 14:16:37 UTC 2023"
+              exit 1
+            fi
+            NORMALIZED_TIME="$(LC_ALL=C TZ=UTC date -u -d "$INPUT_TIME" +'%a %b %d %T UTC %Y' 2>/dev/null || true)"
+            if [ "$NORMALIZED_TIME" != "$INPUT_TIME" ]; then
+              echo "::error::构建时间无效，或星期与日期不匹配"
+              exit 1
+            fi
+            DATESTR="$INPUT_TIME"
+          else
+            DATESTR="$(TZ='UTC' date +'%a %b %d %T %Z %Y')"
+          fi
+
+          echo "使用构建时间: $DATESTR"
+          echo "KBUILD_BUILD_TIMESTAMP=$DATESTR" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_VERSION=1" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=build-user" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=build-host" >> "$GITHUB_ENV"
+
+          MKCOMPILE_H="$KERNEL_ROOT/common/scripts/mkcompile_h"
+          perl -pi -e "s{UTS_VERSION=\"\\\$\(echo \\\$UTS_VERSION \\\$CONFIG_FLAGS \\\$TIMESTAMP \\| cut -b -\\\$UTS_LEN\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$MKCOMPILE_H"
+          grep -n 'UTS_VERSION=' "$MKCOMPILE_H" | tail -n 3
+
+      - name: 编译内核
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' ./common/build.config.gki.aarch64
+          sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' ./common/build.config.gki.aarch64
+          sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' ./common/build.config.gki.aarch64
+
+          LOG="$GITHUB_WORKSPACE/build.log"
+          set -o pipefail
+          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" 2>&1 | tee "$LOG"
+
+          DIST="$KERNEL_ROOT/out/android12-5.10/dist"
+          test -f "$DIST/Image"
+          echo "构建产物:"
+          ls -lh "$DIST/Image" "$DIST/Image.lz4" 2>/dev/null || ls -lh "$DIST/Image"
+          echo "内核版本横幅:"
+          strings "$DIST/Image" | grep -m1 'Linux version' || true
+          sha256sum "$DIST/Image" | tee "$GITHUB_WORKSPACE/Image.sha256"
+          cp "$DIST/Image" "$ANY_KERNEL3/Image"
+
+      - name: 上传 AnyKernel3 刷入包
+        uses: actions/upload-artifact@v6
+        with:
+          name: AnyKernel3-K50-${{ inputs.ksu_variant }}-5.10.198
+          path: AnyKernel3/*
+          compression-level: 9
+          retention-days: 30
+
+      - name: 上传 SHA256
+        uses: actions/upload-artifact@v6
+        with:
+          name: K50-5.10.198-SHA256
+          path: Image.sha256
+          retention-days: 30
+
+      - name: 上传失败日志
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: K50-Build-Logs
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7

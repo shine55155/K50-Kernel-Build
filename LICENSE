@@ -1,0 +1,17 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+This repository is licensed under the GNU General Public License, version 2 only.
+
+Full license text:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+The workflow references and integrates third-party components under their own
+licenses, including:
+- zzh20188/GKI_KernelSU_SUSFS (GPL-2.0)
+- Numbersf/Action-Build
+- Baka-SU/BakaSU (GPL-2.0)
+- SukiSU-Nova/SukiSU-Nova (GPL-2.0)
+- tiann/KernelSU (GPL-2.0)
+- simonpunk/susfs4ksu (GPL-2.0)
+- maxsteeel/nomount (GPL-2.0)
+- WildKernels/AnyKernel3
