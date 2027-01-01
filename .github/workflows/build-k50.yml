@@ -711,6 +711,13 @@ jobs:
           set -euo pipefail
           cd "$KERNEL_ROOT"
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
+          # BBG 的 Makefile 会在每次解析时用 $(HOSTCC) 现场编译 genheaders，而 GKI 密封工具链的 PATH 里没有 ld，
+          # 且 mrproper/defconfig 阶段还没有 CONFIG_BBG 和 flask.h；限定只在 CONFIG_BBG 已启用时才走 BBG 的兜底生成。
+          BBG_MAKEFILE="$KERNEL_ROOT/common/security/baseband-guard/Makefile"
+          if [ -f "$BBG_MAKEFILE" ]; then
+            sed -i '/^ifneq .*\/flask\.h),)$/,/^endif$/s/^else$/else ifdef CONFIG_BBG/' "$BBG_MAKEFILE"
+            grep -q '^else ifdef CONFIG_BBG$' "$BBG_MAKEFILE" || echo "::warning::BBG Makefile 结构与预期不同，未添加 CONFIG_BBG 保护"
+          fi
           DEFCONFIG="$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig"
           grep -q '^CONFIG_BBG=y$' "$DEFCONFIG" || echo 'CONFIG_BBG=y' >> "$DEFCONFIG"
           sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' "$KERNEL_ROOT/common/security/Kconfig"
@@ -975,15 +982,17 @@ jobs:
             echo "::warning::未找到预编译 ld.lld，跳过 ThinLTO 缓存（ccache 仍生效）"
             exit 0
           fi
-          if [ ! -e "$LLD_PATH.real" ]; then
-            mv "$LLD_PATH" "$LLD_PATH.real"
-            printf '#!/bin/bash\nexec "%s" "$@" --thinlto-cache-dir="%s" --thinlto-cache-policy=cache_size_bytes=3g --thinlto-jobs=%s\n' \
-              "$LLD_PATH.real" "$THINLTO_CACHE" "$(nproc --all)" > "$LLD_PATH"
+          if [ ! -e "$LLD_PATH.orig" ]; then
+            mv "$LLD_PATH" "$LLD_PATH.orig"
+            REAL_LLD=$(readlink -f "$LLD_PATH.orig")
+            # 必须用 argv[0]=ld.lld 执行真实 lld：lld 按程序名选择驱动，叫 ld.lld.real 会退化成通用 lld 而报错
+            printf '#!/bin/bash\nexec -a ld.lld "%s" "$@" --thinlto-cache-dir="%s" --thinlto-cache-policy=cache_size_bytes=3g --thinlto-jobs=%s\n' \
+              "$REAL_LLD" "$THINLTO_CACHE" "$(nproc --all)" > "$LLD_PATH"
             chmod +x "$LLD_PATH"
           fi
           bash -n "$LLD_PATH"
           echo "ThinLTO 缓存目录: $THINLTO_CACHE"
-          echo "已包装链接器: $LLD_PATH -> $LLD_PATH.real"
+          echo "已包装链接器: $LLD_PATH -> $(readlink -f "$LLD_PATH.orig")"
           cat "$LLD_PATH"
 
       - name: 编译内核
