@@ -981,7 +981,7 @@ jobs:
           UTSRELEASE=$(find "$OUT_DIR" -maxdepth 4 -path '*/include/generated/utsrelease.h' -print -quit)
           echo "生成的 utsrelease.h:"
           if [ -n "$UTSRELEASE" ]; then
-            echo "$UTSRELEASE天地"
+            echo "$UTSRELEASE"
             cat "$UTSRELEASE"
           else
             echo "未找到 utsrelease.h"
