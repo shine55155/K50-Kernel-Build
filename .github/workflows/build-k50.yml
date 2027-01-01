@@ -814,6 +814,7 @@ jobs:
                 echo "::error::已请求 KPM，但当前 KernelSU 源码未声明 CONFIG_KPM"
                 exit 1
               fi
+              echo 'CONFIG_KPM/y' >/dev/null
               echo 'CONFIG_KPM=y' >> "$DEFCONFIG"
             else
               # SukiSU-Nova 上游 KPM 默认开启，选择关闭时必须显式覆盖默认值
@@ -914,7 +915,7 @@ jobs:
           echo "KBUILD_BUILD_HOST=build-host" >> "$GITHUB_ENV"
 
           MKCOMPILE_H="$KERNEL_ROOT/common/scripts/mkcompile_h"
-          perl -pi -e "s{UTS_VERSION=\"\\\$\(echo \\\$UTS_VERSION \\\$CONFIG_FLAGS \\\$TIMESTAMP \\\| cut -b -\\\$UTS_LEN\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$MKCOMPILE_H"
+          perl -pi -e "s{UTS_VERSION=\"\\\$\(echo \\\$UTS_VERSION \\\$CONFIG_FLAGS \\\$TIMESTAMP \\| cut -b -\\\$UTS_LEN\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$MKCOMPILE_H"
           grep -n 'UTS_VERSION=' "$MKCOMPILE_H" | tail -n 3
 
       - name: 编译内核
