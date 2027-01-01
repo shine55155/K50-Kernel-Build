@@ -2,7 +2,7 @@
 
 用 GitHub Actions 为 **Redmi K50 / Redmi K50 标准版（rubens，12GB+256GB 等各存储版本通用）** 自动编译 Android 12 GKI 2.0 内核，默认集成 **BakaSU + SUSFS + NoMount + ZRAM LZ4KD/LZ4K + BBG + 网络增强 + CVE 修复链 + Unicode 修复**，并保持与原厂 `5.10.198` 相同的 `uname -r` 与构建时间。
 
-> 本项目参考并复用了 [zzh20188/GKI_KernelSU_SUSFS](https://github.com/zzh20188/GKI_KernelSU_SUSFS)（固定提交 `52c4d421`）的 GKI 构建、SUSFS 兼容脚本、ZRAM LZ4 补丁栈、BBG/网络增强步骤与 CVE-2026-43499 修复链，以及 [Numbersf/Action-Build](https://github.com/Numbersf/Action-Build) 的 Unicode 补丁。**KernelSU 变体、构建管理器通道与运行页面的「构建总结」参考了 [LingLuo17/AnyKernel3](https://github.com/LingLuo17/AnyKernel3)。** ZRAM 的 LZ4K/LZ4KD 与 BBRv3 补丁分别取其上游来源并固定在仓库内。感谢上游作者。
+> 本项目参考并复用了 [zzh20188/GKI_KernelSU_SUSFS](https://github.com/zzh20188/GKI_KernelSU_SUSFS)（固定提交 `52c4d421`）的 GKI 构建、SUSFS 兼容脚本、ZRAM LZ4 补丁栈、BBG/网络增强步骤与 CVE-2026-43499 修复链，以及 [Numbersf/Action-Build](https://github.com/Numbersf/Action-Build) 的 Unicode 补丁与极速编译思路（ccache + ThinLTO 链接缓存 + APT 缓存）。**KernelSU 变体、构建管理器通道与运行页面的「构建总结」参考了 [LingLuo17/AnyKernel3](https://github.com/LingLuo17/AnyKernel3)。** ZRAM 的 LZ4K/LZ4KD 与 BBRv3 补丁分别取其上游来源并固定在仓库内。感谢上游作者。
 
 ## 适用机型
 
@@ -33,6 +33,7 @@
 | LTO | Thin LTO | 兼容老款 GKI 与 vendor 模块 |
 | 构建管理器 | 正式 (Release) | 按所选通道下载上游管理器 APK，并让内核版本对齐到该管理器对应的提交 |
 | 构建总结 | 自动生成 | 运行页面顶部显示变体、管理器版本与提交、通道及全部构建选项 |
+| 极速编译 | 开启 | 参考 Action-Build：ccache（上限 5G）+ ThinLTO 链接缓存（3G）+ APT 软件包缓存；首次运行生成缓存，之后同一变体的构建显著提速 |
 | 产物 | AnyKernel3 + 管理器 APK | 保留原厂 boot 的 ramdisk，仅替换内核 `Image`；管理器 APK 以 `<变体>-Manager(<版本>)` 形式附带 |
 
 ## KernelSU 变体与构建管理器通道
@@ -71,6 +72,7 @@
 - `use_nomount`、`use_zram`、`use_bbg`、`use_networking`、`cve_2026_43499_patch`、`fix_unicode_bypass`：均默认开启，可按需关闭
 - `enable_susfs`：默认开启；关闭后 `SukiSU-Nova` 使用 `main` 分支（非内置 SUSFS），其余变体保持原有分支并打 SUSFS 主补丁
 - `KPM`：仅 `SukiSU-Nova` 支持；BakaSU / KernelSU / KernelSU-Next / FinaSU 目前不支持 KPM，开启会被忽略并给出警告
+- `fast_build`：极速编译，默认开启；启用 ccache、ThinLTO 链接缓存与 APT 软件包缓存三级缓存，关闭后只保留普通 ccache，不包装 `ld.lld`、不走 APT 缓存
 - 自定义内核后缀和构建时间（默认值与原厂一致；后缀留空则自动生成随机标识）
 - `susfs_commit`：默认固定到已验证提交，留空则跟踪上游最新
 
@@ -83,6 +85,7 @@
    - `<变体>-Manager(<版本>)`：与本次内核匹配的管理器 APK；
    - `K50-5.10.198-SHA256`：可核对 `Image` 哈希。
    运行页面顶部的 **构建总结** 会显示变体、管理器版本与提交、通道和全部构建选项。
+   首次使用某个变体时会先生成缓存（耗时与原来相近或略长），同一变体再次构建时命中缓存会明显加快。
 4. **先备份原厂 boot**，再在已安装的 BakaSU / KernelSU / KernelSU-Next / SukiSU-Nova / FinaSU 管理器中「从存储安装」该 AnyKernel3 zip，重启。
 5. 首次开机后安装与内核版本匹配的 Root 管理器（即第 3 步下载的 `<变体>-Manager(...)`）。
 
@@ -103,6 +106,7 @@
 - 所有功能默认打开（BakaSU + SUSFS + NoMount + ZRAM LZ4 + BBG + 网络增强 + CVE 修复链 + Unicode 修复），不再需要手动选择 `FILE`、`KSU_META`、补丁回退次数等参数。
 - 参考 [LingLuo17/AnyKernel3](https://github.com/LingLuo17/AnyKernel3) 丰富了 KernelSU 变体：`BakaSU` / `KernelSU` / `KernelSU-Next` / `SukiSU-Nova` / `FinaSU`，并在选项与构建总结中写清 `SukiSU-Nova` 与原 `SukiSU` / `SukiSU-Ultra` 的更名关系。
 - 新增构建管理器通道（正式 Release / 最新 HEAD）：自动下载对应通道的管理器 APK，按管理器提交对齐内核版本，FinaSU 还会注入管理器证书到第二信任槽。
+- 参考 [Numbersf/Action-Build](https://github.com/Numbersf/Action-Build) 的极速构建思路加入 `fast_build`：ccache + ThinLTO 链接缓存（包装预编译 `ld.lld`，缓存存放 `$KERNEL_ROOT/.thinlto-cache`）+ APT 软件包缓存，三种缓存都用 `actions/cache` 跨运行复用。
 - 每次运行自动生成「构建总结」（运行页面顶部），列出变体、管理器版本/提交、通道与全部构建开关。
 - 固定 SUSFS 提交和 SUSFS 补丁兼容脚本，避免上游更新导致同一配置突然编不过。
 - 将 ZRAM、BBG、网络增强和 CVE 修复链依赖的补丁/脚本固定在仓库内，不依赖构建时拉取可变分支。
@@ -115,6 +119,7 @@
 .github/workflows/build-k50.yml          # 唯一的构建工作流（含管理器通道与构建总结）
 scripts/ksu_manager.py                   # 按变体 + 管理器通道获取上游管理器 APK
 scripts/finasu_compat/extract_manager_cert.py  # 提取 FinaSU 管理器签名证书
+scripts/cache_apt_pkgs.sh                # 极速编译：APT 软件包缓存安装脚本
 zram/                                    # zzh20188 的 LZ4/LZ4HC NEON 加速与补丁脚本
 config/zram.config                       # ZRAM 压缩算法配置片段
 security_patch/                          # CVE-2026-43499 / CVE-2026-53163 修复链
@@ -147,6 +152,9 @@ LICENSE                                  # GPL-2.0
 
 **内核和管理器版本对不上怎么办？**
 除 `KernelSU` 官方版开启 SUSFS 的情况外（内核跟随 `main`，版本号会略高于正式通道的发行版管理器），工作流会把内核源码对齐到所选通道管理器对应的提交，并在「构建总结」和管理器日志中显示管理器版本与提交；重新安装本次构建上传的 `<变体>-Manager(<版本>)` 即可。若想 KernelSU 官方版也严格对齐，可改用「最新 (HEAD)」通道，或把 `susfs_commit` 改成与所选发行版对应的 SUSFS 提交。
+
+**极速编译（fast_build）是怎么加速的？缓存怎么清？**
+开启后同时使用三层缓存：ccache 编译缓存（上限 5G）、ThinLTO 链接缓存（包装预编译 `ld.lld`，加 `--thinlto-cache-dir`/`--thinlto-cache-policy=cache_size_bytes=3g`，目录 `$KERNEL_ROOT/.thinlto-cache`）和 APT 软件包缓存（`scripts/cache_apt_pkgs.sh`）；三层缓存都只在构建成功后用 `actions/cache/save` 保存，命中后构建会明显变短。缓存是固定 key 的不可变快照（`k50-ccache-...-v1`、`k50-thinlto-...-v1`、`k50-apt-...-v1`）：上游内核或工具链更新后若感觉变慢，把工作流里对应 key 的 `-v1` 改成 `-v2` 重新生成，或在仓库的 Actions → Caches 页面手动删除旧缓存。GitHub 每个仓库的缓存总容量约 10GB，超出后旧缓存会自动淘汰。
 
 **想更新到 5.10.209？**
 本工作流针对 5.10.198 的 `android12-5.10-2023-11_r2`，不建议只改 `SUBLEVEL` 而不换源码；应把工作流里的源码标签/提交、`198`、版本后缀和构建时间一起改为 5.10.209 对应的 AOSP 发布标签与值。
