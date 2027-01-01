@@ -108,8 +108,44 @@ def gh_json(path):
     return json.loads(_request(GITHUB_API + path, headers=_gh_headers()))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def gh_download(path):
-    return _request(GITHUB_API + path, headers=_gh_headers({"Accept": "application/octet-stream"}), timeout=300)
+    """下载 Actions 产物 zip。
+
+    产物接口只接受标准的 GitHub JSON Accept（传 application/octet-stream 会得到 415），
+    并且只返回 302 签名下载地址：先在 API 主机上取 Location，再不带 Authorization 去取文件。
+    """
+    url = GITHUB_API + path
+    req = urllib.request.Request(url, headers=_gh_headers())
+    location = None
+    last = None
+    for attempt in range(3):
+        try:
+            with _NO_REDIRECT_OPENER.open(req, timeout=60) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code in (301, 302, 303, 307, 308):
+                location = exc.headers.get("Location")
+                if location:
+                    break
+            if exc.code in (403, 429) or 500 <= exc.code < 600:
+                time.sleep(2 ** attempt)
+                continue
+            raise FetchError(f"HTTP {exc.code} {url}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last = exc
+            time.sleep(2 ** attempt)
+    if not location:
+        raise FetchError(f"请求失败 {url}: {last}")
+    return _request(location, headers={"Accept": "*/*"}, timeout=300)
 
 
 def forgejo_json(path):
