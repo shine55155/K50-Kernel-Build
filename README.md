@@ -33,6 +33,7 @@
 | LTO | Thin LTO | 兼容老款 GKI 与 vendor 模块 |
 | 构建管理器 | 正式 (Release) | 按所选通道下载上游管理器 APK，并让内核版本对齐到该管理器对应的提交 |
 | 构建总结 | 自动生成 | 运行页面顶部显示变体、管理器版本与提交、通道及全部构建选项 |
+| `/proc/config.gz` 伪装 | 开启 | 内核内嵌配置固定为 K50 OS1.0.14.0 原厂 `stock_defconfig`（`config/stock_defconfig`），不暴露实际编译开关 |
 | 极速编译 | 开启 | 参考 Action-Build：ccache（上限 5G）+ ThinLTO 链接缓存（3G）+ APT 软件包缓存；首次运行生成缓存，之后同一变体的构建显著提速 |
 | 产物 | AnyKernel3 + 管理器 APK | 保留原厂 boot 的 ramdisk，仅替换内核 `Image`；管理器 APK 以 `<变体>-Manager(<版本>)` 形式附带 |
 
@@ -107,6 +108,7 @@
 - 参考 [LingLuo17/AnyKernel3](https://github.com/LingLuo17/AnyKernel3) 丰富了 KernelSU 变体：`BakaSU` / `KernelSU` / `KernelSU-Next` / `SukiSU-Nova` / `FinaSU`，并在选项与构建总结中写清 `SukiSU-Nova` 与原 `SukiSU` / `SukiSU-Ultra` 的更名关系。
 - 新增构建管理器通道（正式 Release / 最新 HEAD）：自动下载对应通道的管理器 APK，按管理器提交对齐内核版本，FinaSU 还会注入管理器证书到第二信任槽。
 - 参考 [Numbersf/Action-Build](https://github.com/Numbersf/Action-Build) 的极速构建思路加入 `fast_build`：ccache + ThinLTO 链接缓存（包装预编译 `ld.lld`，缓存存放 `$KERNEL_ROOT/.thinlto-cache`）+ APT 软件包缓存，三种缓存都用 `actions/cache` 跨运行复用。
+- 参考 [shine55155/GKI_KernelSU_SUSFS](https://github.com/shine55155/GKI_KernelSU_SUSFS) 加入「Stock Config 伪装」：`config/stock_defconfig` 就是本机 K50 OS1.0.14.0（5.10.198）原厂内核的配置（与参考仓库同名文件 SHA256 完全一致）；构建时把 `kernel/Makefile` 中 `config_data` 的依赖从实际 `.config` 改为 `arch/arm64/configs/stock_defconfig`，让编译后的 `/proc/config.gz` 输出原厂配置而不是实际编译开关。
 - 每次运行自动生成「构建总结」（运行页面顶部），列出变体、管理器版本/提交、通道与全部构建开关。
 - 固定 SUSFS 提交和 SUSFS 补丁兼容脚本，避免上游更新导致同一配置突然编不过。
 - 将 ZRAM、BBG、网络增强和 CVE 修复链依赖的补丁/脚本固定在仓库内，不依赖构建时拉取可变分支。
@@ -122,6 +124,7 @@ scripts/finasu_compat/extract_manager_cert.py  # 提取 FinaSU 管理器签名�
 scripts/cache_apt_pkgs.sh                # 极速编译：APT 软件包缓存安装脚本
 zram/                                    # zzh20188 的 LZ4/LZ4HC NEON 加速与补丁脚本
 config/zram.config                       # ZRAM 压缩算法配置片段
+config/stock_defconfig                   # K50 OS1.0.14.0 原厂 5.10.198 配置（用于伪装 /proc/config.gz）
 security_patch/                          # CVE-2026-43499 / CVE-2026-53163 修复链
 third_party/SukiSU_patch/                # LZ4K/LZ4KD/LZ4K_OPLUS 源码与 5.10 补丁
 third_party/kernel_patches/              # BBRv3 for android12-5.10 与 5.10 sysctl 前置补丁
@@ -135,6 +138,7 @@ LICENSE                                  # GPL-2.0
 - ShirkNeko/SukiSU_patch：`4ee085a39e3c95e44c9cac7af040e83bf926e6fa`（`other/zram/`）
 - WildKernels/kernel_patches：`7960104be8495dcd0a06a0a6c05cddfebc922827`（`common/bbrv3/` 三个补丁）
 - Numbersf/Action-Build：`449d142dff1cd76e935fb1a4fd107bf7dbe466f8`（Unicode 补丁）
+- shine55155/GKI_KernelSU_SUSFS：`3a8974a57797028c9eba57094cfaae5514c6dad0`（`config/stock_defconfig`，SHA256 `59b3b3bc1ad1b87718c727796d454455d720a8a56462bc228945bd3f45936c4d`，与本机 `E:\Xiaomi\boot\OS1.0.14.0\stock_defconfig` 逐字节一致）
 
 ## 常见问题
 
@@ -155,6 +159,9 @@ LICENSE                                  # GPL-2.0
 
 **极速编译（fast_build）是怎么加速的？缓存怎么清？**
 开启后同时使用三层缓存：ccache 编译缓存（上限 5G）、ThinLTO 链接缓存（包装预编译 `ld.lld`，加 `--thinlto-cache-dir`/`--thinlto-cache-policy=cache_size_bytes=3g`，目录 `$KERNEL_ROOT/.thinlto-cache`）和 APT 软件包缓存（`scripts/cache_apt_pkgs.sh`）；三层缓存都只在构建成功后用 `actions/cache/save` 保存，命中后构建会明显变短。缓存是固定 key 的不可变快照（`k50-ccache-...-v1`、`k50-thinlto-...-v1`、`k50-apt-...-v1`）：上游内核或工具链更新后若感觉变慢，把工作流里对应 key 的 `-v1` 改成 `-v2` 重新生成，或在仓库的 Actions → Caches 页面手动删除旧缓存。GitHub 每个仓库的缓存总容量约 10GB，超出后旧缓存会自动淘汰。
+
+**为什么 `/proc/config.gz` 显示的是原厂配置？**
+这是有意做的「Stock Config 伪装」（参考 shine55155/GKI_KernelSU_SUSFS）：内核内嵌的 `config_data` 固定取自 `config/stock_defconfig`（K50 OS1.0.14.0 原厂 5.10.198 配置），不会暴露 SUSFS、BBG、ZRAM 等实际编译开关；实际生效的仍是构建时的真实配置。这样也可以避免某些检测通过对比 `/proc/config.gz` 识别出改版内核。
 
 **想更新到 5.10.209？**
 本工作流针对 5.10.198 的 `android12-5.10-2023-11_r2`，不建议只改 `SUBLEVEL` 而不换源码；应把工作流里的源码标签/提交、`198`、版本后缀和构建时间一起改为 5.10.209 对应的 AOSP 发布标签与值。
