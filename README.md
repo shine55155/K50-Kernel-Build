@@ -29,7 +29,7 @@
 | BBG 基带保护 | 开启 | `vc-teahouse/Baseband-guard` 内核 LSM，`CONFIG_BBG=y` |
 | 网络增强 | 开启 | BBRv3 作为默认 TCP 拥塞控制，并启用 IPSet、FQ/CAKE、WireGuard、CIFS |
 | CVE 修复链 | 开启 | CVE-2026-43499 + CVE-2026-53163 的 rtmutex/scoped_guard 修复链 |
-| Unicode 不可见码点绕过修复 | 开启 | 固定 Action-Build 补丁；**源码已包含该修复时自动跳过**，打不上或仍含 `ignore_init` 则构建失败 |
+| Unicode 不可见码点绕过修复 | 开启 | 固定 Action-Build 补丁，**始终应用（不跳过）**；打不上或应用后仍含 `ignore_init` 则构建失败 |
 | LTO | Thin LTO | 兼容老款 GKI 与 vendor 模块 |
 | 构建管理器 | 正式 (Release) | 按所选通道下载上游管理器 APK，并让内核版本对齐到该管理器对应的提交 |
 | 构建总结 | 自动生成 | 运行页面顶部显示变体、管理器版本与提交、通道及全部构建选项 |
