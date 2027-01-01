@@ -407,6 +407,42 @@ jobs:
           grep -q '^VERSION = 5$' "$KERNEL_ROOT/common/Makefile"
           grep -q '^PATCHLEVEL = 10$' "$KERNEL_ROOT/common/Makefile"
 
+      - name: 应用 Stock Config 伪装（/proc/config.gz 对齐原厂）
+        run: |
+          set -euo pipefail
+          STOCK_SRC="$GITHUB_WORKSPACE/config/stock_defconfig"
+          STOCK_DST="$KERNEL_ROOT/common/arch/arm64/configs/stock_defconfig"
+          STOCK_SHA256="59b3b3bc1ad1b87718c727796d454455d720a8a56462bc228945bd3f45936c4d"
+
+          if [ ! -f "$STOCK_SRC" ]; then
+            echo "::error::未找到原厂配置 $STOCK_SRC（应随仓库提供）"
+            exit 1
+          fi
+          echo "$STOCK_SHA256  $STOCK_SRC" | sha256sum -c -
+          mkdir -p "$(dirname "$STOCK_DST")"
+          cp "$STOCK_SRC" "$STOCK_DST"
+          echo "已复制 stock_defconfig -> $STOCK_DST（$(wc -l < "$STOCK_DST") 行，OS1.0.14.0 原厂 5.10.198 配置）"
+
+          NEW_RULE='$(obj)/config_data: arch/arm64/configs/stock_defconfig FORCE'
+          OLD_RULE='$(obj)/config_data: $(KCONFIG_CONFIG) FORCE'
+          TARGET_MAKEFILE="$KERNEL_ROOT/common/kernel/Makefile"
+
+          if [ ! -f "$TARGET_MAKEFILE" ]; then
+            echo "::error::未找到 $TARGET_MAKEFILE"
+            exit 1
+          fi
+          if grep -qF "$NEW_RULE" "$TARGET_MAKEFILE"; then
+            echo "config_data 规则已指向 stock_defconfig，跳过替换"
+          elif grep -qF "$OLD_RULE" "$TARGET_MAKEFILE"; then
+            sed -i 's|$(obj)/config_data: $(KCONFIG_CONFIG) FORCE|$(obj)/config_data: arch/arm64/configs/stock_defconfig FORCE|' "$TARGET_MAKEFILE"
+            grep -qF "$NEW_RULE" "$TARGET_MAKEFILE"
+            echo "已替换 config_data 规则: $TARGET_MAKEFILE"
+          else
+            echo "::error::未在 $TARGET_MAKEFILE 找到规则: $OLD_RULE"
+            exit 1
+          fi
+          echo "Stock Config 伪装完成：/proc/config.gz 将输出 OS1.0.14.0 原厂配置"
+
       - name: 应用 CVE-2026-43499 rtmutex 修复链
         if: env.CVE_2026_43499_PATCH == 'true'
         run: |
