@@ -56,7 +56,7 @@ on:
         type: boolean
         default: true
       fix_unicode_bypass:
-        description: "启用 Unicode 不可见码点绕过修复（源码已含则自动跳过）"
+        description: "启用 Unicode 不可见码点绕过修复（始终应用补丁）"
         required: true
         type: boolean
         default: true
@@ -129,7 +129,7 @@ jobs:
           echo "BBG 基带保护: $USE_BBG"
           echo "网络增强 (BBRv3/IPSet/Qdisc/CIFS/WireGuard): $USE_NETWORKING"
           echo "CVE-2026-43499 rtmutex 修复链: $CVE_2026_43499_PATCH"
-          echo "Unicode 不可见码点绕过修复: $FIX_UNICODE_BYPASS（源码已含则跳过）"
+          echo "Unicode 不可见码点绕过修复: $FIX_UNICODE_BYPASS"
           echo "KPM: $USE_KPM"
           echo "自定义内核后缀: ${VERSION_INPUT:-<自动>}"
           echo "构建时间: ${BUILD_TIME_INPUT:-<当前 UTC>}"
@@ -666,11 +666,8 @@ jobs:
             echo "::error::源码缺少 fs/unicode/mkutf8data.c，无法应用 Unicode 修复"
             exit 1
           fi
-          if ! grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
-            echo "源码已包含 Unicode 不可见字符绕过修复，跳过补丁"
-            exit 0
-          fi
 
+          echo "始终应用 Unicode 不可见字符绕过修复补丁（不跳过）..."
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
             -o "$RUNNER_TEMP/unicode_bypass.patch" \
             "https://raw.githubusercontent.com/Numbersf/Action-Build/449d142dff1cd76e935fb1a4fd107bf7dbe466f8/patches/unicode_bypass_fix_6.1-.patch"
@@ -1255,7 +1252,7 @@ jobs:
             echo "| KPM | $KPM_ROW |"
             echo "| NoMount 元模块 | $(flag "$USE_NOMOUNT") |"
             echo "| \`CVE-2026-43499\` 修复 | $(flag "$CVE_2026_43499_PATCH") |"
-            echo "| Unicode 不可见码点修复 | $(flag "$FIX_UNICODE_BYPASS")（源码已含则自动跳过） |"
+            echo "| Unicode 不可见码点修复 | $(flag "$FIX_UNICODE_BYPASS") |"
             echo "| 自定义内核版本后缀 | $VER_ROW |"
             echo "| 内核构建时间 | $TIME_ROW |"
             echo ""
