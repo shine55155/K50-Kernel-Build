@@ -12,6 +12,14 @@ licenses, including:
 - Baka-SU/BakaSU (GPL-2.0)
 - SukiSU-Nova/SukiSU-Nova (GPL-2.0)
 - tiann/KernelSU (GPL-2.0)
+- KernelSU-Next/KernelSU-Next (GPL-2.0)
+- pershoot/KernelSU-Next (GPL-2.0)
+- LyraVoid/FinaSU (GPL-2.0)
 - simonpunk/susfs4ksu (GPL-2.0)
 - maxsteeel/nomount (GPL-2.0)
 - WildKernels/AnyKernel3
+
+KernelSU variant selection, the build manager channel and the build summary
+layout were modeled after LingLuo17/AnyKernel3 (GPL-3.0). Only the approach was
+referenced; the scripts added here (scripts/ksu_manager.py and
+scripts/finasu_compat/extract_manager_cert.py) are independent implementations.
