@@ -1,0 +1,31 @@
+name: 测试 GITHUB_TOKEN 推送工作流文件（一次性）
+
+permissions:
+  contents: write
+
+on:
+  push:
+    paths:
+      - .github/workflows/push-wf-test.yml
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 测试推送
+        run: |
+          set -uo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '\n# probe\n' >> .github/workflows/build-k50.yml
+          git add .github/workflows/build-k50.yml
+          git commit -m "probe workflow push"
+          if git push origin HEAD:main 2>/tmp/e; then
+            echo "::notice::PUSH_OK"
+          else
+            echo "::warning::PUSH_FAILED"
+            tail -c 600 /tmp/e | sed 's/^/::error::/'
+            exit 1
+          fi
