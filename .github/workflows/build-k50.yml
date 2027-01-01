@@ -7,14 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       ksu_variant:
-        description: "Root 管理器（默认 BakaSU）"
+        description: "KernelSU 变体（SukiSU-Nova 即原 SukiSU / SukiSU-Ultra，已更名；KernelSU 为官方版）"
         required: true
         type: choice
         options:
           - BakaSU
-          - SukiSU
-          - Official
+          - KernelSU
+          - KernelSU-Next
+          - SukiSU-Nova
+          - FinaSU
         default: BakaSU
+      build_channel:
+        description: "构建管理器通道：正式 (Release) 对齐官方发行版；最新 (HEAD) 取上游最新可用管理器"
+        required: true
+        type: choice
+        options:
+          - "正式 (Release)"
+          - "最新 (HEAD)"
+        default: "正式 (Release)"
       enable_susfs:
         description: "启用内置 SUSFS（默认开启）"
         required: true
@@ -51,7 +61,7 @@ on:
         type: boolean
         default: true
       use_kpm:
-        description: "KPM 内核模块支持（BakaSU/SukiSU 可选，默认关闭）"
+        description: "KPM 内核模块支持（仅 SukiSU-Nova 支持；其他变体自动忽略，默认关闭）"
         required: true
         type: choice
         options:
@@ -76,7 +86,7 @@ on:
 
 jobs:
   build-k50:
-    name: "K50 ${{ inputs.ksu_variant }} 5.10.198"
+    name: "K50 ${{ inputs.ksu_variant }} 5.10.198（${{ inputs.build_channel }}）"
     runs-on: ubuntu-24.04
     timeout-minutes: 80
 
@@ -85,6 +95,7 @@ jobs:
       CCACHE_NOHASHDIR: "true"
       CCACHE_HARDLINK: "true"
       KSU_VARIANT: ${{ inputs.ksu_variant }}
+      BUILD_CHANNEL: ${{ inputs.build_channel }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       USE_NOMOUNT: ${{ inputs.use_nomount }}
       USE_ZRAM: ${{ inputs.use_zram }}
@@ -102,7 +113,8 @@ jobs:
         run: |
           echo "Redmi K50 (rubens) GKI 内核构建"
           echo "源码: AOSP GKI common 5.10.198（发布标签 android12-5.10-2023-11_r2，原厂同源提交 226a9632f13d）"
-          echo "Root 管理器: $KSU_VARIANT"
+          echo "KernelSU 变体: $KSU_VARIANT"
+          echo "构建管理器通道: $BUILD_CHANNEL"
           echo "SUSFS: $ENABLE_SUSFS"
           echo "NoMount: $USE_NOMOUNT"
           echo "ZRAM LZ4KD/LZ4K 增强: $USE_ZRAM"
@@ -184,6 +196,25 @@ jobs:
           git config --global user.name "K50-BuildBot"
           git config --global user.email "actions@users.noreply.github.com"
           git config --global advice.detachedHead false
+
+      - name: 获取上游构建管理器（构建管理器通道）
+        id: ksu_manager
+        env:
+          GH_TOKEN: ${{ secrets.KSU_MANAGER_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ksu_manager.py "$KSU_VARIANT" "$BUILD_CHANNEL"
+          ls -lh manager-artifacts/*.apk
+
+      - name: 上传管理器 APK
+        if: steps.ksu_manager.outputs.manager_ver != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ inputs.ksu_variant }}-Manager(${{ steps.ksu_manager.outputs.manager_ver }})
+          path: manager-artifacts/*.apk
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
 
       - name: 安装编译依赖
         run: |
@@ -351,31 +382,143 @@ jobs:
           echo "CVE-2026-43499/CVE-2026-53163 修复链校验通过"
 
       - name: 集成 Root 管理器
+        env:
+          KSU_COMMIT: ${{ steps.ksu_manager.outputs.ksu_commit }}
+          FINASU_CERT_SIZE: ${{ steps.ksu_manager.outputs.cert_size }}
+          FINASU_CERT_HASH: ${{ steps.ksu_manager.outputs.cert_hash }}
         run: |
           set -euo pipefail
           cd "$KERNEL_ROOT"
-          echo "安装 Root 管理器: $KSU_VARIANT"
+          rm -rf KernelSU
+          echo "安装 KernelSU 变体: $KSU_VARIANT（构建管理器通道: $BUILD_CHANNEL）"
+
+          if [ -n "$KSU_COMMIT" ] && ! [[ "$KSU_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::管理器提交格式无效: $KSU_COMMIT"
+            exit 1
+          fi
+
+          # 内核侧版本号对齐到管理器构建对应的提交，避免管理器与内核版本不一致
+          align_kernel_version() {
+            local kbuild="$1" version="$2"
+            sed -i '/fetch --unshallow/d' "$kbuild"
+            printf '\nKSU_VERSION := %s\n' "$version" >> "$kbuild"
+          }
+
           case "$KSU_VARIANT" in
             BakaSU)
+              echo "添加 BakaSU..."
               curl -fsSL --retry 3 https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh | bash -s main
+              if [ -n "$KSU_COMMIT" ]; then
+                git -C KernelSU checkout --detach "$KSU_COMMIT"
+              fi
               ;;
-            SukiSU)
+            KernelSU)
+              echo "添加 KernelSU 官方版..."
+              git clone https://github.com/tiann/KernelSU.git KernelSU
+              if [ "$ENABLE_SUSFS" = "true" ]; then
+                # SUSFS 的 KernelSU 驱动补丁随上游 main 同步，切到较早的发行标签会打不上，
+                # 因此开启 SUSFS 时内核侧保持 main 最新提交，版本号按 main 计算
+                echo "启用 SUSFS：KernelSU 内核侧使用 main 最新提交（不切换到管理器提交 ${KSU_COMMIT:-<无>}）"
+              elif [ -n "$KSU_COMMIT" ]; then
+                git -C KernelSU checkout --detach "$KSU_COMMIT"
+              fi
+              COUNT=$(git -C KernelSU rev-list --count HEAD)
+              align_kernel_version KernelSU/kernel/Kbuild "$((30000 + COUNT))"
+              ;;
+            KernelSU-Next)
+              echo "添加 KernelSU-Next..."
+              if [ "$ENABLE_SUSFS" = "true" ]; then
+                # dev-susfs 分支自带 SUSFS 支持（KernelSU-Next 官方 dev 分支没有 KSU_SUSFS）
+                git clone https://github.com/pershoot/KernelSU-Next.git --branch dev-susfs KernelSU
+                git -C KernelSU fetch --no-tags https://github.com/KernelSU-Next/KernelSU-Next.git \
+                  "+refs/tags/*:refs/tags/*" "+refs/heads/dev:refs/remotes/official/dev"
+                REF="$KSU_COMMIT"
+                if [ -z "$REF" ] || ! git -C KernelSU cat-file -e "${REF}^{commit}" 2>/dev/null; then
+                  echo "::warning::pershoot/KernelSU-Next 中未找到管理器提交 ${REF:-<空>}，版本号改用 HEAD 计算"
+                  REF=HEAD
+                fi
+              else
+                git clone https://github.com/KernelSU-Next/KernelSU-Next.git --branch dev KernelSU
+                if [ -n "$KSU_COMMIT" ]; then
+                  git -C KernelSU checkout --detach "$KSU_COMMIT"
+                fi
+                REF=HEAD
+              fi
+              COUNT=$(git -C KernelSU rev-list --count "$REF")
+              TAG=$(git -C KernelSU describe --tags --abbrev=0 "$REF" 2>/dev/null || echo "v0.0.1")
+              align_kernel_version KernelSU/kernel/Kbuild "$((30000 + COUNT))"
+              printf 'KSU_VERSION_TAG := %s\n' "$TAG" >> KernelSU/kernel/Kbuild
+              ;;
+            SukiSU-Nova)
+              echo "添加 SukiSU-Nova（即原 SukiSU / SukiSU-Ultra，已更名）..."
               if [ "$ENABLE_SUSFS" = "true" ]; then
                 KSU_ARG="builtin"
               else
                 KSU_ARG="main"
               fi
               curl -fsSL --retry 3 https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh | bash -s "$KSU_ARG"
+              # builtin 模式要求内核 UAPI 版本不低于管理器；管理器提交可在 Forgejo 直接读取
+              if [ "$KSU_ARG" = "builtin" ]; then
+                ROUTE="branch/main"
+                if [ -n "$KSU_COMMIT" ]; then
+                  ROUTE="commit/$KSU_COMMIT"
+                fi
+                REQUIRED_UAPI=$(curl -fsSL --retry 3 "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/raw/$ROUTE/uapi/supercall.h" 2>/dev/null \
+                  | sed -nE 's/^.*KERNEL_SU_UAPI_VERSION[[:space:]=]+([0-9]+);?[[:space:]]*$/\1/p' || true)
+                PROVIDED_UAPI=$(sed -nE 's/^.*KERNEL_SU_UAPI_VERSION[[:space:]=]+([0-9]+);?[[:space:]]*$/\1/p' KernelSU/uapi/supercall.h 2>/dev/null || true)
+                if [[ "$REQUIRED_UAPI" =~ ^[0-9]+$ && "$PROVIDED_UAPI" =~ ^[0-9]+$ ]]; then
+                  if [ "$PROVIDED_UAPI" -lt "$REQUIRED_UAPI" ]; then
+                    echo "::error::SukiSU-Nova UAPI 不匹配（管理器要求 $REQUIRED_UAPI，内核 builtin 提供 $PROVIDED_UAPI）"
+                    exit 1
+                  fi
+                  echo "SukiSU-Nova UAPI 校验通过: 内核 $PROVIDED_UAPI >= 管理器要求 $REQUIRED_UAPI"
+                else
+                  echo "::warning::未能解析 SukiSU-Nova UAPI 版本，跳过校验"
+                fi
+              fi
               ;;
-            Official)
-              curl -fsSL --retry 3 https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh | bash -s main
+            FinaSU)
+              echo "添加 FinaSU..."
+              git clone https://github.com/LyraVoid/FinaSU.git --branch master KernelSU
+              if [ -n "$KSU_COMMIT" ]; then
+                git -C KernelSU checkout --detach "$KSU_COMMIT"
+              fi
+              # 注入官方管理器签名证书到第二信任槽，内核才会信任所选通道的管理器
+              if [[ ! "$FINASU_CERT_SIZE" =~ ^0x[0-9a-fA-F]+$ || ! "$FINASU_CERT_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
+                echo "::error::FinaSU 管理器签名证书无效（size=$FINASU_CERT_SIZE hash=$FINASU_CERT_HASH）"
+                exit 1
+              fi
+              echo "注入 FinaSU 管理器签名证书到内核第二信任槽: size=$FINASU_CERT_SIZE sha256=$FINASU_CERT_HASH"
+              awk -v size="$FINASU_CERT_SIZE" -v hash="$FINASU_CERT_HASH" '
+                !done && /^ccflags-y \+= -DEXPECTED_HASH=/ {
+                  print
+                  print "# injected by K50-Kernel-Build: trust the selected FinaSU manager via the second signature slot"
+                  print "KSU_EXPECTED_SIZE2 := " size
+                  print "KSU_EXPECTED_HASH2 := " hash
+                  print "KSU_SECOND_SIGNATURE_RELEASE := 1"
+                  done = 1
+                  next
+                }
+                { print }
+              ' KernelSU/kernel/Kbuild > KernelSU/kernel/Kbuild.tmp && mv KernelSU/kernel/Kbuild.tmp KernelSU/kernel/Kbuild
+              grep -q "^KSU_EXPECTED_SIZE2 := " KernelSU/kernel/Kbuild
+              grep -q "^KSU_EXPECTED_HASH2 := " KernelSU/kernel/Kbuild
+              grep -q "^KSU_SECOND_SIGNATURE_RELEASE := 1$" KernelSU/kernel/Kbuild
               ;;
             *)
-              echo "::error::未知 Root 管理器: $KSU_VARIANT"
+              echo "::error::未知 KernelSU 变体: $KSU_VARIANT"
               exit 1
               ;;
           esac
+
           test -d "$KERNEL_ROOT/KernelSU"
+          if [ ! -e "$KERNEL_ROOT/common/drivers/kernelsu" ]; then
+            ln -sfnT ../../KernelSU/kernel "$KERNEL_ROOT/common/drivers/kernelsu"
+          fi
+          grep -q 'obj-.*CONFIG_KSU.*kernelsu/' "$KERNEL_ROOT/common/drivers/Makefile" || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$KERNEL_ROOT/common/drivers/Makefile"
+          grep -qF 'source "drivers/kernelsu/Kconfig"' "$KERNEL_ROOT/common/drivers/Kconfig" || \
+            printf '\nsource "drivers/kernelsu/Kconfig"\n' >> "$KERNEL_ROOT/common/drivers/Kconfig"
           echo "Root 管理器提交: $(git -C "$KERNEL_ROOT/KernelSU" rev-parse HEAD)"
 
       - name: 拉取 SUSFS
@@ -406,9 +549,22 @@ jobs:
             -o "$RUNNER_TEMP/susfs_apply.sh" \
             "https://raw.githubusercontent.com/zzh20188/GKI_KernelSU_SUSFS/52c4d42183420bac8516d4a5880ed23de7696f81/scripts/susfs_fixes/apply.sh"
           cd "$KERNEL_ROOT"
+          # 把界面上的变体名映射为 SUSFS 兼容脚本能识别的取值：
+          # Official = KernelSU 官方补丁；Next = 内置 SUSFS；SukiSU = SukiSU-Nova 内置 SUSFS；FinaSU 同样内置 SUSFS
+          case "$KSU_VARIANT" in
+            KernelSU) SUSFS_KSU_VARIANT="Official" ;;
+            KernelSU-Next) SUSFS_KSU_VARIANT="Next" ;;
+            SukiSU-Nova) SUSFS_KSU_VARIANT="SukiSU" ;;
+            BakaSU) SUSFS_KSU_VARIANT="BakaSU" ;;
+            FinaSU) SUSFS_KSU_VARIANT="FinaSU" ;;
+            *)
+              echo "::error::未知 KernelSU 变体: $KSU_VARIANT"
+              exit 1
+              ;;
+          esac
           ANDROID_VERSION=android12 \
           KERNEL_VERSION=5.10 \
-          KSU_VARIANT="$KSU_VARIANT" \
+          KSU_VARIANT="$SUSFS_KSU_VARIANT" \
           OS_PATCH_LEVEL=2023-11 \
           SUB_LEVEL=198 \
           KERNEL_PATCHES="$RUNNER_TEMP/unused-kernel-patches" \
@@ -642,19 +798,29 @@ jobs:
           cat >> "$DEFCONFIG" <<'EOF'
           CONFIG_TMPFS_XATTR=y
           CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_DEBUG_KERNEL=y
+          CONFIG_KALLSYMS_ALL=y
           CONFIG_KSU=y
           EOF
 
-          if [ "$USE_KPM" = "enabled (开启)" ]; then
-            if [ "$KSU_VARIANT" = "Official" ]; then
-              echo "::warning::KernelSU Official 不支持 KPM，已忽略 KPM 开关"
-            else
+          if [ "$KSU_VARIANT" = "FinaSU" ]; then
+            # FinaSU 默认使用 Tracepoint 后端（内置 SUSFS 时同样可选 SUSFS Inline，但 Tracepoint 是上游默认值）
+            echo 'CONFIG_KSU_HOOK_TRACEPOINT=y' >> "$DEFCONFIG"
+          fi
+
+          if [ "$KSU_VARIANT" = "SukiSU-Nova" ]; then
+            if [ "$USE_KPM" = "enabled (开启)" ]; then
               if ! grep -RqsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' "$KERNEL_ROOT/common" "$KERNEL_ROOT/KernelSU" 2>/dev/null; then
                 echo "::error::已请求 KPM，但当前 KernelSU 源码未声明 CONFIG_KPM"
                 exit 1
               fi
               echo 'CONFIG_KPM=y' >> "$DEFCONFIG"
+            else
+              # SukiSU-Nova 上游 KPM 默认开启，选择关闭时必须显式覆盖默认值
+              echo '# CONFIG_KPM is not set' >> "$DEFCONFIG"
             fi
+          elif [ "$USE_KPM" = "enabled (开启)" ]; then
+            echo "::warning::KernelSU 变体 $KSU_VARIANT 不支持 KPM，已忽略 KPM 开关"
           fi
 
           if [ "$ENABLE_SUSFS" = "true" ]; then
@@ -748,7 +914,7 @@ jobs:
           echo "KBUILD_BUILD_HOST=build-host" >> "$GITHUB_ENV"
 
           MKCOMPILE_H="$KERNEL_ROOT/common/scripts/mkcompile_h"
-          perl -pi -e "s{UTS_VERSION=\"\\\$\(echo \\\$UTS_VERSION \\\$CONFIG_FLAGS \\\$TIMESTAMP \\| cut -b -\\\$UTS_LEN\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$MKCOMPILE_H"
+          perl -pi -e "s{UTS_VERSION=\"\\\$\(echo \\\$UTS_VERSION \\\$CONFIG_FLAGS \\\$TIMESTAMP \\\| cut -b -\\\$UTS_LEN\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$MKCOMPILE_H"
           grep -n 'UTS_VERSION=' "$MKCOMPILE_H" | tail -n 3
 
       - name: 编译内核
@@ -777,8 +943,11 @@ jobs:
           fi
           echo "构建配置: $KCONFIG"
           echo "关键配置:"
-          grep -E '^CONFIG_(KSU|KSU_SUSFS[A-Z_]*|NOMOUNT|ZRAM|ZRAM_DEF_COMP_LZ4KD|ZSMALLOC|CRYPTO_LZ4K[A-Z_]*|BBG|TCP_CONG_BBR3|DEFAULT_BBR3|DEFAULT_TCP_CONG|IP_SET|NET_SCH_CAKE|WIREGUARD|CIFS|TMPFS_XATTR|TMPFS_POSIX_ACL|LOCALVERSION)=' "$KCONFIG" || true
-          REQUIRED_CONFIGS=(CONFIG_KSU)
+          grep -E '^CONFIG_(KSU|KSU_SUSFS[A-Z_]*|KSU_HOOK_TRACEPOINT|KPM|KALLSYMS_ALL|NOMOUNT|ZRAM|ZRAM_DEF_COMP_LZ4KD|ZSMALLOC|CRYPTO_LZ4K[A-Z_]*|BBG|TCP_CONG_BBR3|DEFAULT_BBR3|DEFAULT_TCP_CONG|IP_SET|NET_SCH_CAKE|WIREGUARD|CIFS|TMPFS_XATTR|TMPFS_POSIX_ACL|LOCALVERSION)=' "$KCONFIG" || true
+          REQUIRED_CONFIGS=(CONFIG_KSU CONFIG_KALLSYMS_ALL)
+          if [ "$KSU_VARIANT" = "SukiSU-Nova" ] && [ "$USE_KPM" = "enabled (开启)" ]; then
+            REQUIRED_CONFIGS+=(CONFIG_KPM)
+          fi
           if [ "$ENABLE_SUSFS" = "true" ]; then
             REQUIRED_CONFIGS+=(CONFIG_KSU_SUSFS)
           fi
@@ -804,6 +973,10 @@ jobs:
               exit 1
             fi
           done
+          if [ "$KSU_VARIANT" = "SukiSU-Nova" ] && [ "$USE_KPM" != "enabled (开启)" ] && grep -q '^CONFIG_KPM=y$' "$KCONFIG"; then
+            echo "::error::SukiSU-Nova 已关闭 KPM，但最终配置仍启用 CONFIG_KPM"
+            exit 1
+          fi
 
           UTSRELEASE=$(find "$OUT_DIR" -maxdepth 4 -path '*/include/generated/utsrelease.h' -print -quit)
           echo "生成的 utsrelease.h:"
@@ -847,3 +1020,90 @@ jobs:
           path: build.log
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: 构建总结
+        if: always()
+        env:
+          MANAGER_VER: ${{ steps.ksu_manager.outputs.manager_ver }}
+          MANAGER_COMMIT: ${{ steps.ksu_manager.outputs.ksu_commit }}
+          CHANNEL_TAG: ${{ steps.ksu_manager.outputs.channel_tag }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+
+          flag() { [ "$1" = "true" ] && echo "✅ 启用" || echo "➖ 关闭"; }
+
+          case "$BUILD_CHANNEL" in
+            最新*|测试*|latest*|test*|HEAD*) CH_LABEL="最新通道（HEAD）" ;;
+            *) CH_LABEL="正式通道（Release）" ;;
+          esac
+
+          if [ -n "$MANAGER_VER" ]; then
+            MANAGER_ROW="\`$MANAGER_VER\`"
+            if [ -n "$CHANNEL_TAG" ]; then
+              MANAGER_ROW="$MANAGER_ROW（标签 \`$CHANNEL_TAG\`）"
+            fi
+          else
+            MANAGER_ROW="未获取"
+          fi
+
+          if [ "$USE_KPM" != "enabled (开启)" ]; then
+            KPM_ROW="➖ 关闭"
+          elif [ "$KSU_VARIANT" = "SukiSU-Nova" ]; then
+            KPM_ROW="✅ 启用"
+          else
+            KPM_ROW="⚠️ 已选，$KSU_VARIANT 不支持（已忽略）"
+          fi
+
+          case "$JOB_STATUS" in
+            success) STATUS_ROW="✅ 构建成功" ;;
+            cancelled) STATUS_ROW="⏹️ 已取消" ;;
+            *) STATUS_ROW="❌ 构建失败" ;;
+          esac
+
+          VER_ROW="${VERSION_INPUT:-默认（与原厂一致）}"
+          TIME_ROW="${BUILD_TIME_INPUT:-自动（当前 UTC）}"
+
+          {
+            echo "## 📊 构建总结"
+            echo ""
+            if [ -n "$MANAGER_VER" ]; then
+              echo "**$KSU_VARIANT** · 管理器 \`$MANAGER_VER\` · $CH_LABEL"
+            else
+              echo "**$KSU_VARIANT** · 管理器未获取 · $CH_LABEL"
+            fi
+            if [ "$KSU_VARIANT" = "SukiSU-Nova" ]; then
+              echo ""
+              echo "> ℹ️ SukiSU-Nova 即原 SukiSU / SukiSU-Ultra（已更名）；管理器 APK 文件名以 \`SukiSU_Nova_\` 开头，应用包名为 \`com.sukisu.nova\`。"
+            fi
+            echo ""
+            echo "### ⚙️ 构建选项"
+            echo ""
+            echo "| 功能 | 选择 |"
+            echo "|:---|:---|"
+            echo "| 构建状态 | $STATUS_ROW |"
+            echo "| KernelSU 变体 | $KSU_VARIANT |"
+            echo "| 构建管理器通道 | $CH_LABEL |"
+            echo "| 管理器版本 | $MANAGER_ROW |"
+            if [ -n "$MANAGER_COMMIT" ]; then
+              echo "| 管理器提交 | \`${MANAGER_COMMIT:0:12}\` |"
+            fi
+            echo "| SUSFS | $(flag "$ENABLE_SUSFS") |"
+            echo "| ZRAM 压缩（LZ4KD/LZ4K） | $(flag "$USE_ZRAM") |"
+            echo "| BBG 基带保护 | $(flag "$USE_BBG") |"
+            echo "| 网络增强（BBRv3/IPSet/Qdisc/CIFS/WireGuard） | $(flag "$USE_NETWORKING") |"
+            echo "| KPM | $KPM_ROW |"
+            echo "| NoMount 元模块 | $(flag "$USE_NOMOUNT") |"
+            echo "| \`CVE-2026-43499\` 修复 | $(flag "$CVE_2026_43499_PATCH") |"
+            echo "| Unicode 不可见码点修复 | $(flag "$FIX_UNICODE_BYPASS")（源码已含则自动跳过） |"
+            echo "| 自定义内核版本后缀 | $VER_ROW |"
+            echo "| 内核构建时间 | $TIME_ROW |"
+            echo ""
+            echo "### 📦 产物"
+            echo ""
+            echo "- \`AnyKernel3-K50-$KSU_VARIANT-5.10.198\`：AnyKernel3 卡刷包（在管理器内「从存储安装」）"
+            if [ -n "$MANAGER_VER" ]; then
+              echo "- \`$KSU_VARIANT-Manager($MANAGER_VER)\`：与所选通道对应的管理器 APK"
+            fi
+            echo "- \`K50-5.10.198-SHA256\`：内核 \`Image\` 的 SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"
