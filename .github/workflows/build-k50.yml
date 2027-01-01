@@ -83,6 +83,11 @@ on:
         required: false
         type: string
         default: "276b2328194da6700bf4df0475d9a6ea76032934"
+      fast_build:
+        description: "极速编译：启用 ccache + ThinLTO 链接缓存 + APT 缓存（默认开启）"
+        required: true
+        type: boolean
+        default: true
 
 jobs:
   build-k50:
@@ -91,9 +96,10 @@ jobs:
     timeout-minutes: 80
 
     env:
-      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_COMPILERCHECK: "none"
       CCACHE_NOHASHDIR: "true"
-      CCACHE_HARDLINK: "true"
+      CCACHE_NOHARDLINK: "true"
+      CCACHE_MAXSIZE: "5G"
       KSU_VARIANT: ${{ inputs.ksu_variant }}
       BUILD_CHANNEL: ${{ inputs.build_channel }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
@@ -107,6 +113,7 @@ jobs:
       VERSION_INPUT: ${{ inputs.version }}
       BUILD_TIME_INPUT: ${{ inputs.build_time }}
       SUSFS_COMMIT_INPUT: ${{ inputs.susfs_commit }}
+      FAST_BUILD: ${{ inputs.fast_build }}
 
     steps:
       - name: 显示构建配置
@@ -115,6 +122,7 @@ jobs:
           echo "源码: AOSP GKI common 5.10.198（发布标签 android12-5.10-2023-11_r2，原厂同源提交 226a9632f13d）"
           echo "KernelSU 变体: $KSU_VARIANT"
           echo "构建管理器通道: $BUILD_CHANNEL"
+          echo "极速编译: $FAST_BUILD"
           echo "SUSFS: $ENABLE_SUSFS"
           echo "NoMount: $USE_NOMOUNT"
           echo "ZRAM LZ4KD/LZ4K 增强: $USE_ZRAM"
@@ -216,28 +224,56 @@ jobs:
           compression-level: 9
           retention-days: 30
 
+      - name: 恢复 APT 缓存
+        id: apt_cache
+        if: env.FAST_BUILD == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.apt-pkg-cache
+          key: k50-apt-${{ runner.os }}-v1
+          restore-keys: |
+            k50-apt-${{ runner.os }}-
+
       - name: 安装编译依赖
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ccache python3 git curl build-essential \
-            libssl-dev bison flex libelf-dev libncurses-dev dwarves zip unzip
+          set -euo pipefail
+          if [ "$FAST_BUILD" = "true" ]; then
+            bash scripts/cache_apt_pkgs.sh "$HOME/.apt-pkg-cache" \
+              ccache python3 git curl build-essential libssl-dev bison flex \
+              libelf-dev libncurses-dev dwarves zip unzip
+          else
+            sudo apt-get update
+            sudo apt-get install -y ccache python3 git curl build-essential \
+              libssl-dev bison flex libelf-dev libncurses-dev dwarves zip unzip
+          fi
+
+      - name: 恢复 ccache 缓存
+        id: ccache_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.ccache
+          key: k50-ccache-${{ runner.os }}-${{ inputs.ksu_variant }}-v1
+          restore-keys: |
+            k50-ccache-${{ runner.os }}-${{ inputs.ksu_variant }}-
+
+      - name: 恢复 ThinLTO 缓存
+        id: thinlto_cache
+        if: env.FAST_BUILD == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/android12-5.10-198/.thinlto-cache
+          key: k50-thinlto-${{ runner.os }}-${{ inputs.ksu_variant }}-v1
+          restore-keys: |
+            k50-thinlto-${{ runner.os }}-${{ inputs.ksu_variant }}-
 
       - name: 配置 ccache
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.ccache"
           echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
-          ccache --max-size=2G
           ccache --set-config=compression=true
+          ccache -M "$CCACHE_MAXSIZE"
           ccache -s
-
-      - name: 恢复 ccache 缓存
-        uses: actions/cache@v5
-        with:
-          path: ~/.ccache
-          key: k50-android12-5.10.198-ccache-${{ github.sha }}
-          restore-keys: |
-            k50-android12-5.10.198-ccache-
 
       - name: 克隆 AnyKernel3
         run: |
@@ -917,6 +953,39 @@ jobs:
           perl -pi -e "s{UTS_VERSION=\"\\\$\(echo \\\$UTS_VERSION \\\$CONFIG_FLAGS \\\$TIMESTAMP \\| cut -b -\\\$UTS_LEN\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$MKCOMPILE_H"
           grep -n 'UTS_VERSION=' "$MKCOMPILE_H" | tail -n 3
 
+      - name: 配置极速编译（ThinLTO 链接缓存）
+        if: env.FAST_BUILD == 'true'
+        run: |
+          set -euo pipefail
+          THINLTO_CACHE="$KERNEL_ROOT/.thinlto-cache"
+          mkdir -p "$THINLTO_CACHE"
+
+          CLANG_BIN=""
+          if [ -f "$KERNEL_ROOT/common/build.config.common" ]; then
+            CLANG_BIN=$(sed -nE 's/^CLANG_PREBUILT_BIN=//p' "$KERNEL_ROOT/common/build.config.common" | tr -d '"' | head -n 1 || true)
+          fi
+          LLD_PATH=""
+          if [ -n "$CLANG_BIN" ]; then
+            LLD_PATH="$KERNEL_ROOT/$CLANG_BIN/ld.lld"
+          fi
+          if [ ! -e "$LLD_PATH" ]; then
+            LLD_PATH=$(find "$KERNEL_ROOT" -maxdepth 7 -path '*/clang/host/linux-x86/*/bin/ld.lld' -print -quit 2>/dev/null || true)
+          fi
+          if [ -z "$LLD_PATH" ] || [ ! -e "$LLD_PATH" ]; then
+            echo "::warning::未找到预编译 ld.lld，跳过 ThinLTO 缓存（ccache 仍生效）"
+            exit 0
+          fi
+          if [ ! -e "$LLD_PATH.real" ]; then
+            mv "$LLD_PATH" "$LLD_PATH.real"
+            printf '#!/bin/bash\nexec "%s" "$@" --thinlto-cache-dir="%s" --thinlto-cache-policy=cache_size_bytes=3g --thinlto-jobs=%s\n' \
+              "$LLD_PATH.real" "$THINLTO_CACHE" "$(nproc --all)" > "$LLD_PATH"
+            chmod +x "$LLD_PATH"
+          fi
+          bash -n "$LLD_PATH"
+          echo "ThinLTO 缓存目录: $THINLTO_CACHE"
+          echo "已包装链接器: $LLD_PATH -> $LLD_PATH.real"
+          cat "$LLD_PATH"
+
       - name: 编译内核
         timeout-minutes: 50
         run: |
@@ -1021,6 +1090,51 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: 检查缓存体积
+        id: cache_size
+        run: |
+          set -euo pipefail
+          ccache -s || true
+          check_size() {
+            local dir="$1" name="$2" size
+            if [ ! -d "$dir" ]; then
+              echo "${name}_save=false" >> "$GITHUB_OUTPUT"
+              return
+            fi
+            size=$(du -sm "$dir" | cut -f1)
+            echo "$dir 大小: ${size}MB"
+            if [ "$size" -ge 5 ]; then
+              echo "${name}_save=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::$name 缓存小于 5MB，跳过保存"
+              echo "${name}_save=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          check_size "$HOME/.ccache" ccache
+          check_size "$KERNEL_ROOT/.thinlto-cache" thinlto
+          check_size "$HOME/.apt-pkg-cache" apt
+
+      - name: 保存 ccache 缓存
+        if: steps.cache_size.outputs.ccache_save == 'true' && steps.ccache_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.ccache
+          key: k50-ccache-${{ runner.os }}-${{ inputs.ksu_variant }}-v1
+
+      - name: 保存 ThinLTO 缓存
+        if: env.FAST_BUILD == 'true' && steps.cache_size.outputs.thinlto_save == 'true' && steps.thinlto_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/android12-5.10-198/.thinlto-cache
+          key: k50-thinlto-${{ runner.os }}-${{ inputs.ksu_variant }}-v1
+
+      - name: 保存 APT 缓存
+        if: env.FAST_BUILD == 'true' && steps.cache_size.outputs.apt_save == 'true' && steps.apt_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.apt-pkg-cache
+          key: k50-apt-${{ runner.os }}-v1
+
       - name: 构建总结
         if: always()
         env:
@@ -1092,6 +1206,7 @@ jobs:
             echo "| ZRAM 压缩（LZ4KD/LZ4K） | $(flag "$USE_ZRAM") |"
             echo "| BBG 基带保护 | $(flag "$USE_BBG") |"
             echo "| 网络增强（BBRv3/IPSet/Qdisc/CIFS/WireGuard） | $(flag "$USE_NETWORKING") |"
+            echo "| 极速编译（ccache/ThinLTO/APT 缓存） | $(flag "$FAST_BUILD") |"
             echo "| KPM | $KPM_ROW |"
             echo "| NoMount 元模块 | $(flag "$USE_NOMOUNT") |"
             echo "| \`CVE-2026-43499\` 修复 | $(flag "$CVE_2026_43499_PATCH") |"
