@@ -814,7 +814,6 @@ jobs:
                 echo "::error::已请求 KPM，但当前 KernelSU 源码未声明 CONFIG_KPM"
                 exit 1
               fi
-              echo 'CONFIG_KPM/y' >/dev/null
               echo 'CONFIG_KPM=y' >> "$DEFCONFIG"
             else
               # SukiSU-Nova 上游 KPM 默认开启，选择关闭时必须显式覆盖默认值
@@ -982,7 +981,7 @@ jobs:
           UTSRELEASE=$(find "$OUT_DIR" -maxdepth 4 -path '*/include/generated/utsrelease.h' -print -quit)
           echo "生成的 utsrelease.h:"
           if [ -n "$UTSRELEASE" ]; then
-            echo "$UTSRELEASE"
+            echo "$UTSRELEASE天地"
             cat "$UTSRELEASE"
           else
             echo "未找到 utsrelease.h"
