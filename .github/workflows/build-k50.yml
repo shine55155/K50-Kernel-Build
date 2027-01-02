@@ -441,6 +441,22 @@ jobs:
             echo "::error::未在 $TARGET_MAKEFILE 找到规则: $OLD_RULE"
             exit 1
           fi
+          # kernel/configs.c 用 .incbin 引用 config_data.gz；ccache 和 ThinLTO 链接缓存只按
+          # 源码/位码哈希判断，不会感知被 incbin 的外部文件内容变化。把 stock_defconfig 的哈希
+          # 写入 configs.c 的模块汇编注释，使 configs.o 的缓存键随 stock_defconfig 内容变化，
+          # 避免复用旧缓存里内置“实际编译配置”的对象。
+          STOCK_HASH=$(sha256sum "$STOCK_SRC" | awk '{print $1}')
+          CONFIGS_C="$KERNEL_ROOT/common/kernel/configs.c"
+          if [ ! -f "$CONFIGS_C" ]; then
+            echo "::error::未找到 $CONFIGS_C"
+            exit 1
+          fi
+          CACHE_TAG="k50-stock-config ${STOCK_HASH}"
+          if ! grep -qF "$CACHE_TAG" "$CONFIGS_C"; then
+            printf '\nasm("// %s\\n");\n' "$CACHE_TAG" >> "$CONFIGS_C"
+          fi
+          grep -qF "$CACHE_TAG" "$CONFIGS_C"
+          echo "configs.o 缓存失效标记: $CACHE_TAG"
           echo "Stock Config 伪装完成：/proc/config.gz 将输出 OS1.0.14.0 原厂配置"
 
       - name: 应用 CVE-2026-43499 rtmutex 修复链
@@ -1102,6 +1118,19 @@ jobs:
           echo "${BANNER:-未找到}"
           if [ -z "$BANNER" ]; then
             echo "::error::Image 中未找到 Linux version 5.10.198 横幅"
+            exit 1
+          fi
+
+          EXTRACTED_CONFIG="$RUNNER_TEMP/extracted_config"
+          if ! bash "$KERNEL_ROOT/common/scripts/extract-ikconfig" "$DIST/Image" > "$EXTRACTED_CONFIG"; then
+            echo "::error::无法从 Image 提取内嵌内核配置"
+            exit 1
+          fi
+          if cmp -s "$EXTRACTED_CONFIG" "$GITHUB_WORKSPACE/config/stock_defconfig"; then
+            echo "内嵌配置校验通过：Image 中的 /proc/config.gz 与 stock_defconfig 完全一致"
+          else
+            echo "::error::Image 内嵌配置与 stock_defconfig 不一致，Stock Config 伪装未生效"
+            diff -u "$GITHUB_WORKSPACE/config/stock_defconfig" "$EXTRACTED_CONFIG" | head -n 40 || true
             exit 1
           fi
 
